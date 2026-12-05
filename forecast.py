@@ -108,8 +108,9 @@ def load_and_aggregate(input_path: str, use_price: bool) -> pd.DataFrame:
     df.columns = [c.strip() for c in df.columns]
 
     # Normalize column naming between raw and pre-aggregated inputs.
-    if "asin" in df.columns and "ASIN" not in df.columns:
-        df = df.rename(columns={"asin": "ASIN"})
+    for alias in ("asin", "SKU", "sku"):
+        if alias in df.columns and "ASIN" not in df.columns:
+            df = df.rename(columns={alias: "ASIN"})
     unit_col = "shipped_units" if "shipped_units" in df.columns else TARGET
     df = df.rename(columns={unit_col: TARGET})
 
@@ -119,7 +120,9 @@ def load_and_aggregate(input_path: str, use_price: bool) -> pd.DataFrame:
     df[TARGET] = pd.to_numeric(df[TARGET], errors="coerce")
 
     df = df.dropna(subset=[DATE] + KEY + [TARGET])
-    df = df[(df["ASIN"] != "") & (df["postal_code"] != "") & (df[TARGET] > 0)]
+    for c in KEY:
+        df = df[df[c] != ""]
+    df = df[df[TARGET] > 0]
 
     agg_map = {TARGET: "sum"}
     # Carry price/discount as demand drivers if present and requested.
@@ -147,11 +150,13 @@ def densify(agg: pd.DataFrame) -> pd.DataFrame:
     full_idx = pd.date_range(start, end, freq="D", name=DATE)
 
     frames = []
-    for (asin, pc), g in agg.groupby(KEY, sort=False):
+    for key_vals, g in agg.groupby(KEY, sort=False):
+        if not isinstance(key_vals, tuple):
+            key_vals = (key_vals,)
         g = g.set_index(DATE).reindex(full_idx)
         g[TARGET] = g[TARGET].fillna(0.0)
-        g["ASIN"] = asin
-        g["postal_code"] = pc
+        for col, val in zip(KEY, key_vals):
+            g[col] = val
         if price_cols:
             # Price persists on no-ship days; forward/back fill then default.
             g[price_cols] = g[price_cols].ffill().bfill()
@@ -305,8 +310,8 @@ def add_features(dense: pd.DataFrame) -> pd.DataFrame:
         df["hot_x_weekend"] = df["is_hot"].fillna(0.0) * df["is_weekend"]
 
     # Categorical keys for the global model.
-    df["ASIN"] = df["ASIN"].astype("category")
-    df["postal_code"] = df["postal_code"].astype("category")
+    for c in KEY:
+        df[c] = df[c].astype("category")
 
     df.attrs["price_cols"] = price_cols
     df.attrs["origin"] = origin
@@ -327,7 +332,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
         + ["dow", "is_weekend", "day", "month", "weekofyear", "dayofyear", "time_idx"]
         + HOLIDAY_COLS
         + [c for c in PEAK_COLS if c in df.columns]
-        + ["ASIN", "postal_code"]
+        + KEY
         + price_cols
         + weather_cols
     )
@@ -362,7 +367,7 @@ def seasonal_naive(df_hist: pd.DataFrame, eval_df: pd.DataFrame, season=7) -> np
     hist = df_hist.set_index(KEY + [DATE])[TARGET]
     preds = []
     for _, r in eval_df.iterrows():
-        key = (r["ASIN"], r["postal_code"], r[DATE] - pd.Timedelta(days=season))
+        key = tuple(r[c] for c in KEY) + (r[DATE] - pd.Timedelta(days=season),)
         preds.append(hist.get(key, 0.0))
     return np.array(preds, dtype=float)
 
@@ -437,7 +442,7 @@ def train_lgb(train_df, feats, valid_df=None, num_boost_round=1500):
     weights = _sample_weights(train_df) if USE_WEIGHTS else None
     dtrain = lgb.Dataset(train_df[feats], label=train_df[TARGET],
                          weight=weights,
-                         categorical_feature=["ASIN", "postal_code"],
+                         categorical_feature=KEY,
                          free_raw_data=False)
     callbacks = [lgb.log_evaluation(period=0)]
     valid_sets = [dtrain]
@@ -446,13 +451,36 @@ def train_lgb(train_df, feats, valid_df=None, num_boost_round=1500):
         dvalid = lgb.Dataset(valid_df[feats], label=valid_df[TARGET],
                              weight=vweights,
                              reference=dtrain,
-                             categorical_feature=["ASIN", "postal_code"],
+                             categorical_feature=KEY,
                              free_raw_data=False)
         valid_sets.append(dvalid)
         callbacks.append(lgb.early_stopping(stopping_rounds=100, verbose=False))
     model = lgb.train(lgb_params(monotone), dtrain, num_boost_round=num_boost_round,
                       valid_sets=valid_sets, callbacks=callbacks)
     return model
+
+
+def print_model_weights(model, feats: list[str], out_path: str | None = None) -> pd.DataFrame:
+    """Print and optionally save LightGBM feature importances (gain & split)."""
+    gain = model.feature_importance(importance_type="gain")
+    split = model.feature_importance(importance_type="split")
+    total_gain = float(gain.sum()) or 1.0
+    total_split = float(split.sum()) or 1.0
+    wdf = pd.DataFrame({
+        "feature": feats,
+        "gain": gain,
+        "gain_pct": 100.0 * gain / total_gain,
+        "split": split,
+        "split_pct": 100.0 * split / total_split,
+    }).sort_values("gain", ascending=False).reset_index(drop=True)
+    print("\n========== MODEL WEIGHTS (LightGBM Feature Importance) ==========")
+    print(f"{'feature':<24}{'gain_pct':>10}{'split':>10}{'split_pct':>11}")
+    for _, row in wdf.head(20).iterrows():
+        print(f"{row['feature']:<24}{row['gain_pct']:>9.2f}%{int(row['split']):>10d}{row['split_pct']:>10.2f}%")
+    if out_path:
+        wdf.to_csv(out_path, sep="\t", index=False)
+        print(f"[weights] wrote {len(wdf)} feature weights -> {out_path}")
+    return wdf
 
 
 BUFFER_DAYS = max(LAGS + YEAR_LAGS) + max(ROLL_WINDOWS) + 5  # history for features
@@ -586,9 +614,11 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
         block[TARGET] = np.nan
         if exog_cols:
             # Start from last-known value (carry-forward fallback).
+            key_tuples = [k if len(KEY) > 1 else k[0]
+                          for k in zip(*(block[col] for col in KEY))]
             for c in exog_cols:
-                block[c] = [future_price.get((a, p), {}).get(c, np.nan)
-                            for a, p in zip(block["ASIN"], block["postal_code"])]
+                block[c] = [future_price.get(k, {}).get(c, np.nan)
+                            for k in key_tuples]
             # Override with the day's known covariate values where available.
             pday = price_by_day.get(day)
             if pday is not None:
@@ -643,9 +673,10 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
                 # (units - units / (1 + pct_effect/100)) BEFORE summing —
                 # percentages themselves aren't additive across postal codes
                 # since each ZIP has a different base prediction.
-                explain_out.setdefault(asin, {}).setdefault(day_str, []).append(
-                    {"postal_code": rows_meta.loc[i, "postal_code"],
-                     "units": round(float(pred[i]), 3), "features": top})
+                explain_entry = {"units": round(float(pred[i]), 3), "features": top}
+                if "postal_code" in rows_meta.columns:
+                    explain_entry["postal_code"] = rows_meta.loc[i, "postal_code"]
+                explain_out.setdefault(asin, {}).setdefault(day_str, []).append(explain_entry)
 
         # Write the RAW prediction back so it feeds future lags — see the
         # comment above pred's computation for why this must not be the
@@ -754,15 +785,15 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
 
     # Baseline 1: same-day-last-year (lag-365) — natural for a 1-year horizon.
     hist_idx = df.set_index(KEY + [DATE])[TARGET]
-    p_ly = np.array([hist_idx.get((a, p, d - pd.Timedelta(days=365)), 0.0)
-                     for a, p, d in zip(merged["ASIN"], merged["postal_code"], merged[DATE])])
+    p_ly = np.array([hist_idx.get(tuple(vals) + (d - pd.Timedelta(days=365),), 0.0)
+                     for *vals, d in zip(*(merged[c] for c in KEY), merged[DATE])])
 
     # Baseline 2: Croston/TSB flat rate from training history.
     hist_by_key = {k: g.sort_values(DATE)[TARGET].to_numpy()
                    for k, g in df[df[DATE] <= train_end].groupby(KEY, sort=False)}
     tsb_rate = {k: croston_tsb(v) for k, v in hist_by_key.items()}
-    p_tsb = np.array([tsb_rate.get((a, p), 0.0)
-                      for a, p in zip(merged["ASIN"], merged["postal_code"])])
+    p_tsb = np.array([tsb_rate.get(k if len(KEY) > 1 else k[0], 0.0)
+                      for k in zip(*(merged[c] for c in KEY))])
 
     print(f"\n========== DAILY-LEVEL BACKTEST ({test_start.date()}..{test_end.date()}) ==========")
     _metric_table(y_true, {"LightGBM (global)": p_lgb,
@@ -829,6 +860,7 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
     with open(meta_path, "w") as fh:
         json.dump(meta, fh, indent=2)
     print(f"[backtest] wrote run metadata -> {meta_path}")
+    print_model_weights(model, feats, os.path.join(os.path.dirname(out_path), "model_weights.tsv"))
     return best_iter
 
 
@@ -848,6 +880,7 @@ def backtest_trailing(df, feats, backtest_days):
     p_sn = seasonal_naive(df[df[DATE] <= cutoff], test, season=7)
     print("\n========== 1-STEP-AHEAD BACKTEST ==========")
     _metric_table(y_true, {"LightGBM (global)": p_lgb, "SeasonalNaive(7)": p_sn})
+    print_model_weights(model, feats)
     return best_iter
 
 
@@ -914,6 +947,7 @@ def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None
         print(f"[forecast] wrote per-day explainability -> {ep}")
     print("\nForecast sample:")
     print(fc.head(10).to_string(index=False))
+    print_model_weights(model, feats, os.path.join(os.path.dirname(out_path), "model_weights.tsv"))
     return fc
 
 
@@ -992,13 +1026,17 @@ def main():
                          "ad-spend effect — whether this feature should be default-on "
                          "is a dedicated future validation step once real campaign "
                          "history accumulates, same as --weights/--monotone's history.")
+    ap.add_argument("--grain", choices=["sku-zip", "sku"], default="sku-zip",
+                    help="Training grain: 'sku-zip' (ASIN x postal_code x ship_day, default) "
+                         "or 'sku' (ASIN/SKU x ship_day, summed across postal codes).")
     args = ap.parse_args()
 
-    global USE_WEIGHTS, USE_MONOTONE
+    global KEY, USE_WEIGHTS, USE_MONOTONE
+    KEY = ["ASIN"] if args.grain == "sku" else ["ASIN", "postal_code"]
     USE_WEIGHTS = args.weights
     USE_MONOTONE = args.monotone
-    print(f"[config] sample_weights={USE_WEIGHTS} monotone={USE_MONOTONE} "
-          f"jpholiday={'on' if _HAS_JPHOLIDAY else 'OFF'}")
+    print(f"[config] grain={args.grain} key={KEY} sample_weights={USE_WEIGHTS} "
+          f"monotone={USE_MONOTONE} jpholiday={'on' if _HAS_JPHOLIDAY else 'OFF'}")
 
     agg = load_and_aggregate(args.input, use_price=not args.no_price)
     dense = densify(agg)
@@ -1028,8 +1066,12 @@ def main():
         weather_cols = [c for c in wx.columns if c not in ("postal_code", "ship_day", DATE)]
         price_cols_saved = dense.attrs.get("price_cols", [])
         origin_saved = dense.attrs.get("origin", dense[DATE].min())
-        dense = dense.merge(wx[["postal_code", DATE] + weather_cols],
-                            on=["postal_code", DATE], how="left")
+        if "postal_code" in KEY:
+            dense = dense.merge(wx[["postal_code", DATE] + weather_cols],
+                                on=["postal_code", DATE], how="left")
+        else:
+            wx_day = wx.groupby(DATE, as_index=False)[weather_cols].mean()
+            dense = dense.merge(wx_day, on=DATE, how="left")
         dense.attrs["price_cols"] = price_cols_saved
         dense.attrs["origin"] = origin_saved
         dense.attrs["weather_cols"] = weather_cols
