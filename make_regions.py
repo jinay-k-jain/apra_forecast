@@ -34,12 +34,12 @@ def region_of(pin: str) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default=os.path.join(HERE, "with_price.tsv"))
-    ap.add_argument("--weather", default=os.path.join(HERE, "weather_india.tsv"))
+    ap.add_argument("--input", default=os.path.join(HERE, "data", "client", "with_price.tsv"))
+    ap.add_argument("--weather", default=os.path.join(HERE, "data", "external", "weather_india.tsv"))
     ap.add_argument("--weight-end", required=True)
-    ap.add_argument("--sales-out", default=os.path.join(HERE, "with_price_regions.tsv"))
-    ap.add_argument("--weather-out", default=os.path.join(HERE, "weather_regions.tsv"))
-    ap.add_argument("--map-out", default=os.path.join(HERE, "region_map.tsv"))
+    ap.add_argument("--sales-out", default=os.path.join(HERE, "data", "client", "with_price_regions.tsv"))
+    ap.add_argument("--weather-out", default=os.path.join(HERE, "data", "external", "weather_regions.tsv"))
+    ap.add_argument("--map-out", default=os.path.join(HERE, "data", "client", "region_map.tsv"))
     args = ap.parse_args()
 
     d = pd.read_csv(args.input, sep="\t", dtype={"postal_code": str, "SKU": str})

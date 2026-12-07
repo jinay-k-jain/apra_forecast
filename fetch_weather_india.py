@@ -100,10 +100,10 @@ def add_derived(wx, key):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default=os.path.join(HERE, "with_price.tsv"))
-    ap.add_argument("--postal-table", default=os.path.join(HERE, "india_postal_codes.csv"))
-    ap.add_argument("--output", default=os.path.join(HERE, "weather_india.tsv"))
-    ap.add_argument("--overall-output", default=os.path.join(HERE, "weather_india_overall.tsv"))
+    ap.add_argument("--input", default=os.path.join(HERE, "data", "client", "with_price.tsv"))
+    ap.add_argument("--postal-table", default=os.path.join(HERE, "data", "external", "india_postal_codes.csv"))
+    ap.add_argument("--output", default=os.path.join(HERE, "data", "external", "weather_india.tsv"))
+    ap.add_argument("--overall-output", default=os.path.join(HERE, "data", "external", "weather_india_overall.tsv"))
     ap.add_argument("--start", default=None, help="Default: first ship_day minus 30 days")
     ap.add_argument("--end", default=None, help="Default: last ship_day")
     ap.add_argument("--weight-end", default="2026-05-31",

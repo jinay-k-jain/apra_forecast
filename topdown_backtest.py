@@ -124,7 +124,7 @@ class LaunchModel:
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--input", default=os.path.join(HERE, "with_price.tsv"))
+    ap.add_argument("--input", default=os.path.join(HERE, "data", "client", "with_price.tsv"))
     ap.add_argument("--test-start", default="2026-06-01")
     ap.add_argument("--refresh-days", type=int, default=28)
     ap.add_argument("--level1", default="mean28",
@@ -142,7 +142,7 @@ def main():
                          "quintile of units received")
     ap.add_argument("--launch-max-age", type=int, default=None,
                     help="Ignore pending SKUs whose first receipt is older than this many days")
-    ap.add_argument("--product-master", default=os.path.join(HERE, "product_master.tsv"))
+    ap.add_argument("--product-master", default=os.path.join(HERE, "data", "client", "product_master.tsv"))
     ap.add_argument("--launch-top-zips", type=int, default=10,
                     help="Pending SKUs are spread over this many top ZIPs of the receiving site")
     ap.add_argument("--region-map", default=None,
@@ -153,7 +153,7 @@ def main():
                          "regions by each region's share of the last --region-window days.")
     ap.add_argument("--region-window", type=int, default=28,
                     help="Days of recent history behind the region shares of a national --level1")
-    ap.add_argument("--out", default=os.path.join(HERE, "backtest_doc_pharma_2026.tsv"))
+    ap.add_argument("--out", default=os.path.join(HERE, "outputs", "backtest_doc_pharma_2026.tsv"))
     args = ap.parse_args()
     if args.region_map and args.level1 == "mean28":
         ap.error("--region-map needs a region-level --level1 file")

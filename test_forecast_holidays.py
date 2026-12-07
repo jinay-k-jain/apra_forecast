@@ -15,7 +15,7 @@ class IndiaHolidayFeatureTests(unittest.TestCase):
         forecast.KEY = [forecast.OVERALL_KEY]
         forecast.USE_HOLIDAYS = True
         self.calendar = forecast.load_holiday_calendar(
-            str(Path(__file__).with_name("holiday.tsv"))
+            str(Path(__file__).parent / "data" / "external" / "holiday.tsv")
         )
         dates = pd.to_datetime([
             "2026-01-26",

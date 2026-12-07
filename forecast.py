@@ -1176,10 +1176,10 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                         "with_price.tsv"),
+                                         "data", "client", "with_price.tsv"),
                     help="Shipment-level or pre-aggregated TSV "
-                         "(defaults to with_price.tsv beside this script)")
-    ap.add_argument("--outdir", default=os.path.dirname(os.path.abspath(__file__)),
+                         "(defaults to data/client/with_price.tsv)")
+    ap.add_argument("--outdir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs"),
                     help="Directory for output files")
     ap.add_argument("--backtest-out", default="backtest_doc_pharma_2026.tsv",
                     help="Output filename (inside --outdir) for --train-end backtest TSV "
@@ -1213,9 +1213,9 @@ def main():
                     help="Exclude holiday calendar and holiday-interaction features")
     ap.add_argument("--holidays",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                         "holiday.tsv"),
+                                         "data", "external", "holiday.tsv"),
                     help="Tab-separated holiday calendar with ship_day, holiday_name, "
-                         "and holiday_type columns (defaults to holiday.tsv beside this script)")
+                         "and holiday_type columns (defaults to data/external/holiday.tsv)")
     ap.add_argument("--train-end", default=None,
                     help="Train on data <= this date, recursively backtest all "
                          "data after it (e.g. 2024-12-31 to backtest 2025). "

@@ -2,7 +2,7 @@
   <configuration default="false" name="Forecast - SKU by postal code" type="PythonConfigurationType" factoryName="Python">
     <module name="forecast" />
     <option name="SCRIPT_NAME" value="$PROJECT_DIR$/forecast.py" />
-    <option name="PARAMETERS" value="--input &quot;$PROJECT_DIR$/with_price.tsv&quot; --grain sku-zip --no-price --as-of 2026-12-05 --horizon 28 --outdir &quot;$PROJECT_DIR$/forecast_runs/sku_zip&quot;" />
+    <option name="PARAMETERS" value="--input &quot;$PROJECT_DIR$/data/client/with_price.tsv&quot; --grain sku-zip --no-price --as-of 2026-12-05 --horizon 28 --outdir &quot;$PROJECT_DIR$/forecast_runs/sku_zip&quot;" />
     <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$" />
     <option name="SDK_HOME" value="$PROJECT_DIR$/.venv/Scripts/python.exe" />
     <option name="IS_MODULE_SDK" value="false" />

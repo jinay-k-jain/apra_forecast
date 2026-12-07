@@ -139,16 +139,16 @@ def add_derived(df):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default=os.path.join(HERE, "with_price.tsv"))
-    ap.add_argument("--postal-table", default=os.path.join(HERE, "india_postal_codes.csv"))
+    ap.add_argument("--input", default=os.path.join(HERE, "data", "client", "with_price.tsv"))
+    ap.add_argument("--postal-table", default=os.path.join(HERE, "data", "external", "india_postal_codes.csv"))
     ap.add_argument("--start", default=None, help="Default: first ship_day minus 30 days")
     ap.add_argument("--end", default=None, help="Default: last ship_day")
     ap.add_argument("--weight-end", required=True,
                     help="Units up to this day weight the overall/region series (<= train end)")
     ap.add_argument("--region-map", default=None, help="region_map.tsv from make_regions.py")
-    ap.add_argument("--output", default=os.path.join(HERE, "aqi_india.tsv"))
-    ap.add_argument("--overall-output", default=os.path.join(HERE, "aqi_india_overall.tsv"))
-    ap.add_argument("--region-output", default=os.path.join(HERE, "aqi_regions.tsv"))
+    ap.add_argument("--output", default=os.path.join(HERE, "data", "external", "aqi_india.tsv"))
+    ap.add_argument("--overall-output", default=os.path.join(HERE, "data", "external", "aqi_india_overall.tsv"))
+    ap.add_argument("--region-output", default=os.path.join(HERE, "data", "external", "aqi_regions.tsv"))
     ap.add_argument("--cache-dir", default=os.path.join(HERE, "forecast_runs", "aqi_cache"))
     args = ap.parse_args()
 

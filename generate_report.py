@@ -110,8 +110,8 @@ def grain_section(title, desc, df, mult):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default=os.path.join(HERE, "backtest_2025.tsv"))
-    ap.add_argument("--output", default=os.path.join(HERE, "wape_report.html"))
+    ap.add_argument("--input", default=os.path.join(HERE, "outputs", "backtest_2025.tsv"))
+    ap.add_argument("--output", default=os.path.join(HERE, "outputs", "wape_report.html"))
     ap.add_argument("--peak-quantile", type=float, default=0.90,
                     help="Peak = actual in the top (1-q) of the group (default 0.90 = busiest decile)")
     ap.add_argument("--top-asins", type=int, default=None,

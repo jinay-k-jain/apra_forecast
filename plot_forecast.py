@@ -47,7 +47,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backtest", default=os.path.join(
         HERE, "forecast_runs", "final", "topdown_D_rw56.tsv"))
-    ap.add_argument("--region-map", default=os.path.join(HERE, "region_map.tsv"))
+    ap.add_argument("--region-map", default=os.path.join(HERE, "data", "client", "region_map.tsv"))
     ap.add_argument("--area", default="110")
     ap.add_argument("--pin", default=None, help="Default: the PIN with most test units")
     ap.add_argument("--outdir", default=os.path.join(HERE, "forecast_runs", "final", "plots"))
