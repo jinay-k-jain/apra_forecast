@@ -125,7 +125,9 @@ def main():
     q = args.peak_quantile
     pct = f"{(1-q)*100:.0f}%"
 
-    df = pd.read_csv(args.input, sep="\t", parse_dates=["ship_day"])
+    df = pd.read_csv(args.input, sep="\t", parse_dates=["ship_day"],
+                     dtype={"postal_code": str})
+    df = df.rename(columns={"SKU": "ASIN"})  # India client files label the product SKU
 
     top_asins = None
     if args.top_asins:

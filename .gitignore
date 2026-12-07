@@ -2,6 +2,24 @@
 venv2/
 __pycache__/
 *.pyc
+*.egg-info/
 .DS_Store
 *.xlsx
 data_2nd_sheet.tsv
+# Private client data and outputs derived from it — never commit
+with_price.tsv
+backtest_doc_pharma_2026*
+forecast_runs/
+forecast_output.tsv
+model_weights.tsv
+product_master.tsv
+receipts.tsv
+weather_india.tsv
+weather_india_overall.tsv
+with_price_regions.tsv
+weather_regions.tsv
+region_map.tsv
+aqi_india.tsv
+aqi_india_overall.tsv
+aqi_regions.tsv
+with_price_spline.tsv

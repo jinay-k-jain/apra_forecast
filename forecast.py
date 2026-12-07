@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Forecast shipped units at the ASIN x postal_code x day grain.
+Forecast shipped units at a selectable daily grain.
 
 Pipeline
 --------
-1. Load shipment-level data and aggregate to ASIN x postal_code x ship_day.
-2. Densify each series onto a full daily calendar (zero-fill no-ship days)
-   so lag/rolling features and intermittency are represented correctly.
+1. Load shipment-level data and aggregate at the selected grain.
+2. Densify each series from its first observation to the final history date
+   (zero-fill no-ship days) so lag/rolling features represent daily history.
 3. Engineer lag, rolling-window, calendar, trend, and price features.
 4. Train a single GLOBAL LightGBM regressor across all series.
 5. Backtest with a time-based holdout and compare against
@@ -23,8 +23,10 @@ seasonality through engineered features. See README docstring for rationale.
 
 Usage
 -----
-    python forecast.py --input /Users/apurv/Downloads/With_Price.tsv
-    python forecast.py --input ... --horizon 28 --no-price
+    python forecast.py --grain sku --outdir forecast_runs/sku
+    python forecast.py --grain sku-zip --outdir forecast_runs/sku_zip
+    python forecast.py --grain sku-zip-site --outdir forecast_runs/sku_zip_site
+    python forecast.py --grain overall --outdir forecast_runs/overall
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import warnings
 
 import numpy as np
@@ -41,18 +44,31 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 import lightgbm as lgb
 
-try:
-    import jpholiday
-    _HAS_JPHOLIDAY = True
-except Exception:  # noqa: BLE001
-    _HAS_JPHOLIDAY = False
-
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
 KEY = ["ASIN", "postal_code"]
+OVERALL_KEY = "__overall"
 TARGET = "shipment_units"
 DATE = "ship_day"
+PRODUCT_ID_OUTPUT_NAME = "ASIN"
+
+
+def output_key_columns() -> list[str]:
+    return [column for column in KEY if column != OVERALL_KEY]
+
+
+def display_column_name(column: str) -> str:
+    return PRODUCT_ID_OUTPUT_NAME if column == "ASIN" else column
+
+
+def rename_output_keys(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.rename(columns={
+        column: display_column_name(column)
+        for column in output_key_columns()
+        if display_column_name(column) != column
+    })
+
 
 LAGS = [1, 2, 3, 7, 14, 21, 28]
 # Yearly-seasonality lags: same day / same weekday window one year back.
@@ -63,10 +79,9 @@ ROLL_WINDOWS = [7, 14, 28]
 DEFAULT_HORIZON = 28          # days to forecast forward
 DEFAULT_BACKTEST_DAYS = 28    # length of the holdout window
 
-# Holiday / calendar feature names (added when jpholiday is available).
+# Holiday / calendar features derived from the India holiday TSV.
 HOLIDAY_COLS = ["is_holiday", "is_holiday_eve", "is_holiday_next",
-                "days_to_holiday", "days_from_holiday",
-                "is_golden_week", "is_obon", "is_year_end_new_year"]
+                "days_to_holiday", "days_from_holiday"]
 
 # Peak-anticipation feature names. Created in add_features when their inputs
 # are present; feature_columns includes only those actually built. These target
@@ -85,36 +100,79 @@ def load_ad_spend_calendar(path: str) -> pd.DataFrame:
     as its own function since this file is read twice (once to merge into the
     historical training frame as a real feature, once as part of the forward
     price_calendar for the recursive forecast)."""
-    adx = pd.read_csv(path, sep="\t", dtype={"asin": "string", "postal_code": "string", "ASIN": "string"})
+    adx = pd.read_csv(path, sep="\t", dtype={
+        "asin": "string", "postal_code": "string", "ASIN": "string",
+        "site_code": "string", "Site_Code": "string",
+    })
     adx.columns = [c.strip() for c in adx.columns]
     if "asin" in adx.columns and "ASIN" not in adx.columns:
         adx = adx.rename(columns={"asin": "ASIN"})
+    if "site_code" in adx.columns and "Site_Code" not in adx.columns:
+        adx = adx.rename(columns={"site_code": "Site_Code"})
     adx[DATE] = pd.to_datetime(adx["ship_day"], errors="coerce").dt.normalize()
-    for c in KEY:
+    entity_keys = output_key_columns()
+    missing_keys = [column for column in entity_keys if column not in adx.columns]
+    if missing_keys:
+        raise ValueError(f"--ad-spend input is missing grain columns: {missing_keys}")
+    for c in entity_keys:
         adx[c] = adx[c].astype("string").str.strip()
+    if OVERALL_KEY in KEY:
+        adx[OVERALL_KEY] = "overall"
     adx["ad_spend_yen"] = pd.to_numeric(adx["ad_spend_yen"], errors="coerce")
     adx = adx.dropna(subset=[DATE] + KEY + ["ad_spend_yen"])
-    return adx[KEY + [DATE, "ad_spend_yen"]]
+    return adx.groupby(KEY + [DATE], as_index=False)["ad_spend_yen"].sum()
+
+
+def parse_ship_days(raw: pd.Series, source: str) -> pd.Series:
+    """Parse ship_day strictly as ISO YYYY-MM-DD.
+
+    Fails loudly instead of silently dropping rows: the client's source Excel
+    once had DD-MM-YYYY text partly auto-converted by Excel into swapped
+    month/day dates, so any non-ISO value means the TSV export went wrong."""
+    text = raw.astype("string").str.strip()
+    parsed = pd.to_datetime(text, format="%Y-%m-%d", errors="coerce")
+    bad = parsed.isna()
+    if bad.any():
+        examples = text[bad].drop_duplicates().head(5).tolist()
+        raise ValueError(f"{source}: {int(bad.sum()):,} ship_day value(s) are not "
+                         f"YYYY-MM-DD, e.g. {examples}. Re-export the data with ISO dates.")
+    return parsed.dt.normalize()
 
 
 def load_and_aggregate(input_path: str, use_price: bool) -> pd.DataFrame:
-    """Read shipment-level TSV and aggregate to ASIN x postal_code x day.
+    """Read shipment-level TSV and aggregate to the configured grain and day.
 
     If the file is already aggregated (has shipment_units), it is used as-is.
     """
-    df = pd.read_csv(input_path, sep="\t", dtype={"asin": "string",
-                                                  "postal_code": "string",
-                                                  "ASIN": "string"})
+    df = pd.read_csv(input_path, sep="\t", dtype={
+        "asin": "string", "postal_code": "string", "ASIN": "string",
+        "site_code": "string", "Site_Code": "string",
+    })
     df.columns = [c.strip() for c in df.columns]
 
-    # Normalize column naming between raw and pre-aggregated inputs.
-    for alias in ("asin", "SKU", "sku"):
-        if alias in df.columns and "ASIN" not in df.columns:
-            df = df.rename(columns={alias: "ASIN"})
+    # Keep ASIN as the internal key while preserving the source label in outputs.
+    global PRODUCT_ID_OUTPUT_NAME
+    product_alias = next(
+        (alias for alias in ("asin", "SKU", "sku")
+         if alias in df.columns and "ASIN" not in df.columns),
+        None,
+    )
+    PRODUCT_ID_OUTPUT_NAME = (
+        "SKU" if product_alias in ("SKU", "sku") else "ASIN"
+    )
+    if product_alias is not None:
+        df = df.rename(columns={product_alias: "ASIN"})
+    if "site_code" in df.columns and "Site_Code" not in df.columns:
+        df = df.rename(columns={"site_code": "Site_Code"})
+    if OVERALL_KEY in KEY:
+        df[OVERALL_KEY] = "overall"
+    missing_keys = [column for column in output_key_columns() if column not in df.columns]
+    if missing_keys:
+        raise ValueError(f"Input is missing columns required for this grain: {missing_keys}")
     unit_col = "shipped_units" if "shipped_units" in df.columns else TARGET
     df = df.rename(columns={unit_col: TARGET})
 
-    df[DATE] = pd.to_datetime(df[DATE], errors="coerce").dt.normalize()
+    df[DATE] = parse_ship_days(df[DATE], input_path)
     for c in KEY:
         df[c] = df[c].astype("string").str.strip()
     df[TARGET] = pd.to_numeric(df[TARGET], errors="coerce")
@@ -141,19 +199,21 @@ def load_and_aggregate(input_path: str, use_price: bool) -> pd.DataFrame:
 
 
 # --------------------------------------------------------------------------- #
-# 2. Densify onto full daily calendar
+# 2. Densify each series onto a daily calendar
 # --------------------------------------------------------------------------- #
-def densify(agg: pd.DataFrame) -> pd.DataFrame:
-    """Reindex every series to the full daily calendar, zero-filling units."""
+def densify(agg: pd.DataFrame, end_date: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Zero-fill no-shipment days from each series' first observation onward."""
     price_cols = agg.attrs.get("price_cols", [])
     start, end = agg[DATE].min(), agg[DATE].max()
-    full_idx = pd.date_range(start, end, freq="D", name=DATE)
+    if end_date is not None:
+        end = max(end, pd.Timestamp(end_date).normalize())
 
     frames = []
     for key_vals, g in agg.groupby(KEY, sort=False):
         if not isinstance(key_vals, tuple):
             key_vals = (key_vals,)
-        g = g.set_index(DATE).reindex(full_idx)
+        series_idx = pd.date_range(g[DATE].min(), end, freq="D", name=DATE)
+        g = g.set_index(DATE).reindex(series_idx)
         g[TARGET] = g[TARGET].fillna(0.0)
         for col, val in zip(KEY, key_vals):
             g[col] = val
@@ -166,45 +226,71 @@ def densify(agg: pd.DataFrame) -> pd.DataFrame:
     dense.attrs["price_cols"] = price_cols
     dense.attrs["origin"] = start
     print(f"[densify] {dense[KEY].drop_duplicates().shape[0]} series x "
-          f"{full_idx.size} days = {len(dense):,} rows")
+          f"{len(dense):,} series-days")
     return dense
 
 
 # --------------------------------------------------------------------------- #
 # 3. Feature engineering
 # --------------------------------------------------------------------------- #
-_HOLIDAY_CACHE: dict | None = None
+def _holiday_slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
 
 
-def _holiday_ordinals() -> set:
-    """Cache the set of Japanese-holiday date ordinals once (2021-2027)."""
-    global _HOLIDAY_CACHE
-    if _HOLIDAY_CACHE is None:
-        if _HAS_JPHOLIDAY:
-            rng = pd.date_range("2021-01-01", "2027-12-31", freq="D")
-            ords = {d.toordinal() for d in rng if jpholiday.is_holiday(d.date())}
-        else:
-            ords = set()
-        _HOLIDAY_CACHE = {"ords": ords,
-                          "sorted": np.array(sorted(ords)) if ords else np.array([])}
-    return _HOLIDAY_CACHE
+def load_holiday_calendar(path: str) -> pd.DataFrame:
+    """Load and validate event rows from a forecast-compatible holiday TSV."""
+    calendar = pd.read_csv(path, sep="\t", dtype="string")
+    calendar.columns = [column.strip() for column in calendar.columns]
+    required = {DATE, "holiday_name", "holiday_type"}
+    missing = required - set(calendar.columns)
+    if missing:
+        raise ValueError(f"Holiday TSV is missing required columns: {sorted(missing)}")
+
+    calendar[DATE] = pd.to_datetime(
+        calendar[DATE].str.strip(), format="%Y-%m-%d", errors="coerce"
+    ).dt.normalize()
+    for column in ("holiday_name", "holiday_type"):
+        calendar[column] = calendar[column].str.strip()
+    invalid = calendar[[DATE, "holiday_name", "holiday_type"]].isna().any(axis=1)
+    invalid |= calendar["holiday_name"].eq("") | calendar["holiday_type"].eq("")
+    if invalid.any():
+        rows = (calendar.index[invalid] + 2).tolist()
+        raise ValueError(f"Holiday TSV has invalid event data on rows: {rows[:10]}")
+
+    calendar = calendar[[DATE, "holiday_name", "holiday_type"]].drop_duplicates()
+    for column in ("holiday_name", "holiday_type"):
+        slugs = calendar[column].drop_duplicates().map(_holiday_slug)
+        if slugs.duplicated().any():
+            raise ValueError(f"Holiday {column} values map to duplicate feature names")
+    if calendar.empty:
+        raise ValueError(f"Holiday TSV contains no events: {path}")
+    return calendar.sort_values([DATE, "holiday_name"]).reset_index(drop=True)
 
 
-def _build_holiday_features(dates: pd.DatetimeIndex) -> pd.DataFrame:
-    """Compute Japanese-holiday calendar features for a set of unique dates.
-
-    Cheap, deterministic, and available for any future date — so these are
-    valid features for both backtest and forward forecasting. Backed by a
-    one-time cached holiday set (the recursive roller calls this per day).
-    """
+def _build_holiday_features(
+    dates: pd.Series | pd.DatetimeIndex,
+    holiday_calendar: pd.DataFrame,
+) -> pd.DataFrame:
+    """Encode holiday dates, event names/types, adjacent days, and distances."""
     uniq = pd.DatetimeIndex(sorted(pd.unique(dates)))
     out = pd.DataFrame({DATE: uniq})
-    cache = _holiday_ordinals()
-    hol_set, hol_ord = cache["ords"], cache["sorted"]
-    if not _HAS_JPHOLIDAY or len(hol_ord) == 0:
-        for c in HOLIDAY_COLS:
-            out[c] = 0
-        return out
+    ordinals = holiday_calendar[DATE].map(lambda value: value.toordinal())
+    hol_set = set(ordinals)
+    hol_ord = np.array(sorted(hol_set), dtype="int64")
+    holiday_names = {
+        _holiday_slug(name): set(
+            holiday_calendar.loc[holiday_calendar["holiday_name"] == name, DATE]
+            .map(lambda value: value.toordinal())
+        )
+        for name in holiday_calendar["holiday_name"].drop_duplicates()
+    }
+    holiday_types = {
+        _holiday_slug(kind): set(
+            holiday_calendar.loc[holiday_calendar["holiday_type"] == kind, DATE]
+            .map(lambda value: value.toordinal())
+        )
+        for kind in holiday_calendar["holiday_type"].drop_duplicates()
+    }
 
     def _days_to(o):  # next holiday on/after o
         i = np.searchsorted(hol_ord, o, side="left")
@@ -217,55 +303,77 @@ def _build_holiday_features(dates: pd.DatetimeIndex) -> pd.DataFrame:
     recs = []
     for d in uniq:
         o = d.toordinal()
-        recs.append({
+        record = {
             "is_holiday": int(o in hol_set),
             "is_holiday_eve": int((o + 1) in hol_set),
             "is_holiday_next": int((o - 1) in hol_set),
             "days_to_holiday": min(_days_to(o), 99),
             "days_from_holiday": min(_days_from(o), 99),
-            # Golden Week (late Apr - early May), Obon (mid-Aug), New Year window.
-            "is_golden_week": int((d.month == 4 and d.day >= 29) or
-                                  (d.month == 5 and d.day <= 6)),
-            "is_obon": int(d.month == 8 and 11 <= d.day <= 16),
-            "is_year_end_new_year": int((d.month == 12 and d.day >= 28) or
-                                        (d.month == 1 and d.day <= 5)),
+        }
+        record.update({
+            f"is_holiday_name_{slug}": int(o in event_dates)
+            for slug, event_dates in holiday_names.items()
         })
+        record.update({
+            f"is_holiday_type_{slug}": int(o in type_dates)
+            for slug, type_dates in holiday_types.items()
+        })
+        recs.append(record)
     feat = pd.DataFrame(recs)
-    for c in HOLIDAY_COLS:
-        out[c] = feat[c].to_numpy()
-    return out
+    return pd.concat([out, feat], axis=1)
 
 
-def add_features(dense: pd.DataFrame) -> pd.DataFrame:
+def _group_roll(values: pd.Series, gid: np.ndarray, shift: int, window: int,
+                how: str, min_periods: int = 1) -> pd.Series:
+    """Per-series values.shift(shift).rolling(window).<how>(), vectorised.
+
+    Equivalent to groupby(KEY).transform(lambda v: v.shift(s).rolling(w).how())
+    but uses pandas' cythonised groupby-shift / groupby-rolling instead of a
+    Python call per series (~50x faster on ~19k series; this runs once per
+    forecast day inside the recursive roller)."""
+    shifted = values.groupby(gid, sort=False).shift(shift)
+    rolled = getattr(shifted.groupby(gid, sort=False)
+                     .rolling(window, min_periods=min_periods), how)()
+    return rolled.reset_index(level=0, drop=True).sort_index()
+
+
+def add_features(
+    dense: pd.DataFrame,
+    holiday_calendar: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     price_cols = dense.attrs.get("price_cols", [])
     # Fixed trend origin so features computed on a small recursive buffer
     # match those computed on the full training frame.
     origin = dense.attrs.get("origin", dense[DATE].min())
     df = dense.sort_values(KEY + [DATE]).reset_index(drop=True)
     grp = df.groupby(KEY, sort=False)[TARGET]
+    gid = df.groupby(KEY, sort=False).ngroup().to_numpy()
+    y = df[TARGET]
 
     # Lag features (short-horizon autocorrelation + weekly cycle).
     for lag in LAGS:
         df[f"lag_{lag}"] = grp.shift(lag)
 
     # Yearly-seasonality lags: same day/week one year back (prior-year actuals).
-    for lag in YEAR_LAGS:
-        df[f"lag_{lag}"] = grp.shift(lag)
-    # Same-week-last-year level: mean of the 7 days ending ~1 year ago.
-    df["ly_week_mean"] = grp.shift(365).rolling(7, min_periods=1).mean().reset_index(drop=True)
+    if USE_YEARLY:
+        for lag in YEAR_LAGS:
+            df[f"lag_{lag}"] = grp.shift(lag)
+        # Same-week-last-year level: mean of the 7 days ending ~1 year ago.
+        df["ly_week_mean"] = _group_roll(y, gid, 365, 7, "mean")
 
     # Rolling stats computed on lagged values (shift(1) avoids leakage).
     for w in ROLL_WINDOWS:
-        shifted = grp.shift(1)
-        df[f"roll_mean_{w}"] = shifted.rolling(w, min_periods=1).mean().reset_index(drop=True)
-        df[f"roll_std_{w}"] = shifted.rolling(w, min_periods=1).std().reset_index(drop=True)
-        df[f"roll_max_{w}"] = shifted.rolling(w, min_periods=1).max().reset_index(drop=True)
+        df[f"roll_mean_{w}"] = _group_roll(y, gid, 1, w, "mean")
+        df[f"roll_std_{w}"] = _group_roll(y, gid, 1, w, "std")
+        df[f"roll_max_{w}"] = _group_roll(y, gid, 1, w, "max")
         # Demand frequency: share of active days in the window (intermittency).
-        df[f"active_rate_{w}"] = (shifted > 0).rolling(w, min_periods=1).mean().reset_index(drop=True)
+        active = y.gt(0).astype("float64").where(y.notna())
+        df[f"active_rate_{w}"] = _group_roll(active, gid, 1, w, "mean")
 
     # YoY growth ratio: trailing-28d level now vs ~1 year ago (carries trend).
-    ly_level = grp.shift(365).rolling(28, min_periods=7).mean().reset_index(drop=True)
-    df["yoy_ratio"] = (df["roll_mean_28"] + 1.0) / (ly_level + 1.0)
+    if USE_YEARLY:
+        ly_level = _group_roll(y, gid, 365, 28, "mean", min_periods=7)
+        df["yoy_ratio"] = (df["roll_mean_28"] + 1.0) / (ly_level + 1.0)
 
     # Calendar / seasonality features
     d = df[DATE].dt
@@ -278,12 +386,22 @@ def add_features(dense: pd.DataFrame) -> pd.DataFrame:
     # Trend index (days since global start) captures YoY growth.
     df["time_idx"] = (df[DATE] - origin).dt.days
 
-    # Japanese-holiday calendar features (merged on unique dates for speed).
-    # Drop any pre-existing holiday columns first so re-running add_features on
-    # a feature frame (recursive roller) doesn't create _x/_y suffix collisions.
-    df = df.drop(columns=[c for c in HOLIDAY_COLS if c in df.columns])
-    hol = _build_holiday_features(df[DATE])
-    df = df.merge(hol, on=DATE, how="left")
+    # Remove stale holiday columns before rebuilding on recursive buffers.
+    holiday_prefixes = ("is_holiday_name_", "is_holiday_type_")
+    stale_holiday_cols = [
+        column for column in df.columns
+        if column in HOLIDAY_COLS or column.startswith(holiday_prefixes)
+    ]
+    df = df.drop(columns=stale_holiday_cols)
+    holiday_cols = []
+    if USE_HOLIDAYS:
+        if holiday_calendar is None:
+            raise ValueError("A holiday calendar is required unless --no-holidays is set")
+        hol = _build_holiday_features(df[DATE], holiday_calendar)
+        if not HOLIDAY_DETAIL:
+            hol = hol[[DATE] + HOLIDAY_COLS]
+        holiday_cols = [column for column in hol.columns if column != DATE]
+        df = df.merge(hol, on=DATE, how="left")
 
     # --- Peak-anticipation features --------------------------------------- #
     # Target the high-demand days the model under-forecasts. Drop any stale
@@ -297,13 +415,13 @@ def add_features(dense: pd.DataFrame) -> pd.DataFrame:
         # Promo depth: discount as a fraction of list (price + discount).
         df["discount_frac"] = disc / (price.abs() + disc.abs() + 1e-6)
         # Promo intensity: today's discount vs the series' trailing-28d discount.
-        tr_disc = (df.groupby(KEY, sort=False)["avg_discount_amt"]
-                   .shift(1).rolling(28, min_periods=1).mean().reset_index(drop=True))
+        tr_disc = _group_roll(df["avg_discount_amt"], gid, 1, 28, "mean")
         df["discount_vs_tr28"] = (disc + 1.0) / (tr_disc.fillna(0.0) + 1.0)
         df["deep_promo"] = (df["discount_frac"] >= 0.15).astype("int8")
         # Interactions: promos amplify demand on weekends / holiday-eves / heat.
         df["promo_x_weekend"] = df["discount_frac"] * df["is_weekend"]
-        df["promo_x_holiday_eve"] = df["discount_frac"] * df["is_holiday_eve"]
+        if USE_HOLIDAYS:
+            df["promo_x_holiday_eve"] = df["discount_frac"] * df["is_holiday_eve"]
         if "is_hot" in df.columns:
             df["promo_x_hot"] = df["discount_frac"] * df["is_hot"].fillna(0.0)
     if "is_hot" in df.columns:
@@ -313,9 +431,27 @@ def add_features(dense: pd.DataFrame) -> pd.DataFrame:
     for c in KEY:
         df[c] = df[c].astype("category")
 
+    if NORMALIZE:
+        df["scale"] = df["roll_mean_28"].fillna(0.0) + SCALE_EPS
+        level_cols = [c for c in df.columns
+                      if c.startswith(LEVEL_PREFIXES) and not c.startswith("n_")]
+        norm = df[level_cols].div(df["scale"], axis=0)
+        norm.columns = [f"n_{c}" for c in level_cols]
+        df = pd.concat([df.drop(columns=[c for c in norm.columns if c in df.columns]),
+                        norm], axis=1)
+
     df.attrs["price_cols"] = price_cols
     df.attrs["origin"] = origin
+    df.attrs["holiday_cols"] = holiday_cols
     return df
+
+
+def predict_units(model, frame: pd.DataFrame, feats, best_iter) -> np.ndarray:
+    """Model prediction converted to units (undoes --normalize-target)."""
+    pred = np.clip(model.predict(frame[feats], num_iteration=best_iter), 0, None)
+    if NORMALIZE:
+        pred = pred * frame["scale"].to_numpy()
+    return pred
 
 
 def feature_columns(df: pd.DataFrame) -> list[str]:
@@ -323,19 +459,25 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
     weather_cols = df.attrs.get("weather_cols", [])
     feats = (
         [f"lag_{l}" for l in LAGS]
-        + [f"lag_{l}" for l in YEAR_LAGS]
-        + ["ly_week_mean", "yoy_ratio"]
+        + ([f"lag_{l}" for l in YEAR_LAGS] + ["ly_week_mean", "yoy_ratio"]
+           if USE_YEARLY else [])
         + [f"roll_mean_{w}" for w in ROLL_WINDOWS]
         + [f"roll_std_{w}" for w in ROLL_WINDOWS]
         + [f"roll_max_{w}" for w in ROLL_WINDOWS]
         + [f"active_rate_{w}" for w in ROLL_WINDOWS]
-        + ["dow", "is_weekend", "day", "month", "weekofyear", "dayofyear", "time_idx"]
-        + HOLIDAY_COLS
-        + [c for c in PEAK_COLS if c in df.columns]
-        + KEY
+        + ["dow", "is_weekend", "day"]
+        + (["month", "weekofyear", "dayofyear"] if USE_YEARLY else [])
+        + ["time_idx"]
+        + (df.attrs.get("holiday_cols", []) if USE_HOLIDAYS else [])
+        + [c for c in PEAK_COLS
+           if c in df.columns and (USE_HOLIDAYS or c != "promo_x_holiday_eve")]
+        + output_key_columns()
         + price_cols
         + weather_cols
     )
+    if NORMALIZE:
+        feats = [f"n_{c}" if c.startswith(LEVEL_PREFIXES) else c
+                 for c in feats if c != "time_idx"]
     return feats
 
 
@@ -395,6 +537,38 @@ def croston_tsb(series: np.ndarray, alpha=0.1, beta=0.1) -> float:
 # regressed WAPE (they push the model to over-forecast), so they are opt-in.
 USE_WEIGHTS = False      # volume sample-weighting toward high-volume series
 USE_MONOTONE = False     # monotone: discount up -> demand up, price up -> down
+USE_HOLIDAYS = True      # disable with --no-holidays for non-holiday baselines
+# Per-holiday-name / per-holiday-type one-hot flags. Off by default: with only
+# ~1 year of history each named holiday occurs once, so a name flag can only
+# memorise a single day in training and is never seen =1 for a test holiday.
+HOLIDAY_DETAIL = False   # enable with --holiday-detail
+# Yearly features (lag_364/365/371, ly_week_mean, yoy_ratio, month,
+# weekofyear, dayofyear) need >1 year of history; disable with
+# --no-yearly-features for short histories (also shrinks the recursive buffer).
+USE_YEARLY = True
+# Level-normalised target (--normalize-target): the model predicts
+# y / scale with scale = trailing 28-day mean + SCALE_EPS (leakage-free: built
+# from shift(1) values). Level features (lags, rolling mean/std/max) are fed as
+# ratios to the same scale and time_idx is dropped, so the model is scale-free
+# and can forecast volume levels never seen in training (fast-growing series;
+# plain trees cannot extrapolate above their training range). Training rows
+# are weighted by scale so the loss stays in real units.
+NORMALIZE = False
+REFIT_FULL = False       # --refit-full: refit on train+val after early stopping
+SCALE_EPS = 0.05
+LEVEL_PREFIXES = ("lag_", "roll_mean_", "roll_std_", "roll_max_", "ly_week_mean")
+# Days with no shipments at all in any series (data outages) — their target
+# is set to NaN: excluded from training labels and from backtest scoring.
+MISSING_DAYS: set = set()
+
+
+def trainable_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Rows usable as training labels: known target and >= max(LAGS) days of
+    series history (replaces a lag_28-notna filter, which would also drop
+    every row whose lag window touches a missing/outage day)."""
+    first = df.groupby(KEY, sort=False)[DATE].transform("min")
+    age = (df[DATE] - first).dt.days
+    return df[df[TARGET].notna() & (age >= max(LAGS))]
 
 
 def _monotone_constraints(feats: list[str]) -> list[int]:
@@ -416,10 +590,12 @@ def _sample_weights(train_df: pd.DataFrame) -> np.ndarray:
     return w / w.mean()
 
 
+OBJECTIVE = "tweedie"   # set from --objective in main()
+
+
 def lgb_params(monotone=None) -> dict:
     p = dict(
-        objective="tweedie",          # handles non-negative, zero-inflated counts
-        tweedie_variance_power=1.2,
+        objective=OBJECTIVE,          # tweedie: non-negative, zero-inflated counts
         metric="mae",
         learning_rate=0.05,
         num_leaves=63,
@@ -431,6 +607,8 @@ def lgb_params(monotone=None) -> dict:
         num_threads=0,
         verbose=-1,
     )
+    if OBJECTIVE == "tweedie":
+        p["tweedie_variance_power"] = 1.2
     if monotone is not None and any(monotone):
         p["monotone_constraints"] = monotone
         p["monotone_constraints_method"] = "advanced"
@@ -440,18 +618,26 @@ def lgb_params(monotone=None) -> dict:
 def train_lgb(train_df, feats, valid_df=None, num_boost_round=1500):
     monotone = _monotone_constraints(feats) if USE_MONOTONE else None
     weights = _sample_weights(train_df) if USE_WEIGHTS else None
-    dtrain = lgb.Dataset(train_df[feats], label=train_df[TARGET],
+    label = train_df[TARGET]
+    if NORMALIZE:
+        label = label / train_df["scale"]
+        weights = train_df["scale"].to_numpy() * (1.0 if weights is None else weights)
+    dtrain = lgb.Dataset(train_df[feats], label=label,
                          weight=weights,
-                         categorical_feature=KEY,
+                         categorical_feature=output_key_columns(),
                          free_raw_data=False)
     callbacks = [lgb.log_evaluation(period=0)]
     valid_sets = [dtrain]
     if valid_df is not None:
         vweights = _sample_weights(valid_df) if USE_WEIGHTS else None
-        dvalid = lgb.Dataset(valid_df[feats], label=valid_df[TARGET],
+        vlabel = valid_df[TARGET]
+        if NORMALIZE:
+            vlabel = vlabel / valid_df["scale"]
+            vweights = valid_df["scale"].to_numpy() * (1.0 if vweights is None else vweights)
+        dvalid = lgb.Dataset(valid_df[feats], label=vlabel,
                              weight=vweights,
                              reference=dtrain,
-                             categorical_feature=KEY,
+                             categorical_feature=output_key_columns(),
                              free_raw_data=False)
         valid_sets.append(dvalid)
         callbacks.append(lgb.early_stopping(stopping_rounds=100, verbose=False))
@@ -467,7 +653,7 @@ def print_model_weights(model, feats: list[str], out_path: str | None = None) ->
     total_gain = float(gain.sum()) or 1.0
     total_split = float(split.sum()) or 1.0
     wdf = pd.DataFrame({
-        "feature": feats,
+        "feature": [display_column_name(feature) for feature in feats],
         "gain": gain,
         "gain_pct": 100.0 * gain / total_gain,
         "split": split,
@@ -484,6 +670,10 @@ def print_model_weights(model, feats: list[str], out_path: str | None = None) ->
 
 
 BUFFER_DAYS = max(LAGS + YEAR_LAGS) + max(ROLL_WINDOWS) + 5  # history for features
+
+
+def buffer_days() -> int:
+    return (max(LAGS + YEAR_LAGS) if USE_YEARLY else max(LAGS)) + max(ROLL_WINDOWS) + 5
 
 # forecast_future()'s calibration curve: a real, uninterrupted 365-day
 # forward forecast has no future actuals to periodically reseed lags with
@@ -518,7 +708,8 @@ MONTHLY_BIAS_CURVE = [1.239, 1.306, 1.316, 1.346, 1.479,
 
 def recursive_forecast(model, dense_history, feats, start_day, end_day,
                        best_iter, future_price=None, price_calendar=None,
-                       explain=False, calibrate_factor=1.0):
+                       explain=False, calibrate_factor=1.0,
+                       holiday_calendar=None):
     """Roll the model forward day-by-day from start_day..end_day inclusive.
 
     Each day's prediction is written back into the history so it feeds the
@@ -583,7 +774,7 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
     explain_out = {} if explain else None
 
     # Seed the working buffer with the tail of real history before start_day.
-    buf = dense_history[dense_history[DATE] >= start_day - pd.Timedelta(days=BUFFER_DAYS)].copy()
+    buf = dense_history[dense_history[DATE] >= start_day - pd.Timedelta(days=buffer_days())].copy()
 
     # Fallback for future rows: last-known exog value per series (carry forward).
     if exog_cols and future_price is None:
@@ -632,7 +823,7 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
         buf.attrs["price_cols"] = price_cols
         buf.attrs["origin"] = origin
 
-        fe = add_features(buf)
+        fe = add_features(buf, holiday_calendar=holiday_calendar)
         mask = fe[DATE] == day
         # pred stays RAW (uncalibrated) — it's what gets written back into
         # buf below to feed subsequent days' lag_*/roll_* features, and it
@@ -645,7 +836,7 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
         # this way produced +18% by month 1 growing to +103% by month 12,
         # nowhere near the intended correction). The reported value is
         # calibrated separately, below, from this same raw pred.
-        pred = np.clip(model.predict(fe.loc[mask, feats], num_iteration=best_iter), 0, None)
+        pred = predict_units(model, fe.loc[mask], feats, best_iter)
         day_factor = _cal_factor_for(day_idx)
         reported_pred = pred * day_factor if day_factor != 1.0 else pred
 
@@ -661,10 +852,10 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
             for i in range(contrib.shape[0]):
                 row_contrib = contrib[i, :-1]
                 top_idx = np.argsort(-np.abs(row_contrib))[:5]
-                top = [{"feature": feats[j],
+                top = [{"feature": display_column_name(feats[j]),
                         "pct_effect": round(float(np.expm1(row_contrib[j])) * 100, 1)}
                        for j in top_idx]
-                asin = rows_meta.loc[i, "ASIN"]
+                entity = rows_meta.loc[i, "ASIN"] if "ASIN" in rows_meta else "overall"
                 day_str = rows_meta.loc[i, DATE].strftime("%Y-%m-%d")
                 # units = this row's own predicted volume (postal_code x day),
                 # carried alongside pct_effect so a consumer aggregating
@@ -674,9 +865,10 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
                 # percentages themselves aren't additive across postal codes
                 # since each ZIP has a different base prediction.
                 explain_entry = {"units": round(float(pred[i]), 3), "features": top}
-                if "postal_code" in rows_meta.columns:
-                    explain_entry["postal_code"] = rows_meta.loc[i, "postal_code"]
-                explain_out.setdefault(asin, {}).setdefault(day_str, []).append(explain_entry)
+                for column in ("postal_code", "Site_Code"):
+                    if column in rows_meta.columns:
+                        explain_entry[column] = rows_meta.loc[i, column]
+                explain_out.setdefault(entity, {}).setdefault(day_str, []).append(explain_entry)
 
         # Write the RAW prediction back so it feeds future lags — see the
         # comment above pred's computation for why this must not be the
@@ -687,7 +879,7 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
         out_rows.append(out)
 
         # Trim buffer to a trailing window to keep each step cheap.
-        buf = buf[buf[DATE] > day - pd.Timedelta(days=BUFFER_DAYS)].copy()
+        buf = buf[buf[DATE] > day - pd.Timedelta(days=buffer_days())].copy()
         day += pd.Timedelta(days=1)
         day_idx += 1
 
@@ -702,7 +894,7 @@ def _metric_table(y_true, preds: dict):
 
 
 def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices=False,
-                    calibrate=False):
+                    calibrate=False, holiday_calendar=None):
     """Train on data <= train_end, forecast every day after it, and score
     against held-out actuals (e.g. train 2023-24, test all 2025).
 
@@ -714,12 +906,15 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
                          are forecast recursively. Realistic operational backtest.
     """
     train_end = pd.Timestamp(train_end).normalize()
-    test = df[df[DATE] > train_end].copy()
+    test = df[(df[DATE] > train_end) & df[TARGET].notna()].copy()
+    if MISSING_DAYS:
+        n_miss = sum(1 for d in MISSING_DAYS if d > train_end)
+        print(f"[backtest] excluding {n_miss} missing (outage) day(s) from test scoring")
     if test.empty:
         raise SystemExit(f"No data after train_end={train_end.date()} to backtest.")
     test_start, test_end = test[DATE].min(), test[DATE].max()
 
-    train = df[df[DATE] <= train_end].dropna(subset=[f"lag_{max(LAGS)}"])
+    train = trainable_rows(df[df[DATE] <= train_end])
     val_cut = train_end - pd.Timedelta(days=28)
     tr, val = train[train[DATE] <= val_cut], train[train[DATE] > val_cut]
 
@@ -730,6 +925,12 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
 
     model = train_lgb(tr, feats, val)
     best_iter = model.best_iteration or model.current_iteration()
+    if REFIT_FULL:
+        # Short histories: the 28-day validation window is the most recent
+        # (and most relevant) data — refit on train+val at the chosen size.
+        model = train_lgb(train, feats, None, num_boost_round=best_iter)
+        print(f"[backtest] refit on all {len(train):,} rows <= {train_end.date()} "
+              f"with best_iter={best_iter}")
 
     base_attrs = {"price_cols": df.attrs.get("price_cols", []),
                   "weather_cols": df.attrs.get("weather_cols", []),
@@ -751,7 +952,8 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
         hist = df[df[DATE] <= train_end].copy()
         hist.attrs.update(base_attrs)
         fc, _ = recursive_forecast(model, hist, feats, test_start, test_end, best_iter,
-                                   price_calendar=price_cal)
+                                   price_calendar=price_cal,
+                                   holiday_calendar=holiday_calendar)
     else:
         # Walk origins through the test window, re-seeding lags with actuals.
         chunks = []
@@ -762,8 +964,10 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
             seed = df[df[DATE] < origin].copy()      # ACTUALS up to this origin
             seed.attrs.update(base_attrs)
             bf, _ = recursive_forecast(model, seed, feats, origin, block_end,
-                                       best_iter, price_calendar=price_cal)
-            raw_sum = float(bf["forecast_units"].sum())
+                                       best_iter, price_calendar=price_cal,
+                                       holiday_calendar=holiday_calendar)
+            # Only days with known actuals count toward calibration.
+            raw_sum = float(bf.loc[~bf[DATE].isin(MISSING_DAYS), "forecast_units"].sum())
             # Rolling calibration: scale by the bias seen on already-realized
             # blocks only (leakage-free — uses past actuals, like real ops).
             if calibrate and cum_f > 0:
@@ -796,9 +1000,11 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
                       for k in zip(*(merged[c] for c in KEY))])
 
     print(f"\n========== DAILY-LEVEL BACKTEST ({test_start.date()}..{test_end.date()}) ==========")
-    _metric_table(y_true, {"LightGBM (global)": p_lgb,
-                           "LastYear(lag365)": p_ly,
-                           "Croston/TSB": p_tsb})
+    baselines = {"LightGBM (global)": p_lgb}
+    if USE_YEARLY:   # a year-ago baseline is meaningless on <1 year of history
+        baselines["LastYear(lag365)"] = p_ly
+    baselines["Croston/TSB"] = p_tsb
+    _metric_table(y_true, baselines)
     tot_a, tot_f = y_true.sum(), p_lgb.sum()
     print(f"\nTotal actual units : {tot_a:,.0f}")
     print(f"Total forecast units (LGBM): {tot_f:,.0f}  "
@@ -824,7 +1030,8 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
     print(mt.to_string())
 
     # Feature importance.
-    imp = pd.DataFrame({"feature": model.feature_name(),
+    imp = pd.DataFrame({"feature": [display_column_name(name)
+                                    for name in model.feature_name()],
                         "gain": model.feature_importance("gain")}
                        ).sort_values("gain", ascending=False).head(15)
     print("\nTop 15 features by gain:")
@@ -833,15 +1040,17 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
     # Save daily forecast vs actual for inspection.
     merged = merged.sort_values(KEY + [DATE])
     merged["forecast_units"] = merged["forecast_units"].round(2)
-    merged[KEY + [DATE, TARGET, "forecast_units"]].rename(
-        columns={TARGET: "actual_units"}).to_csv(out_path, sep="\t", index=False)
+    backtest_output = merged[output_key_columns() + [DATE, TARGET, "forecast_units"]]
+    backtest_output = backtest_output.rename(
+        columns={TARGET: "actual_units"})
+    rename_output_keys(backtest_output).to_csv(out_path, sep="\t", index=False)
     print(f"\n[backtest] wrote daily forecast vs actual -> {out_path}")
 
     # Sidecar with the actual run config, so downstream report generators can
     # describe what was really used instead of assuming a fixed methodology.
     meta_path = out_path[:-4] + ".meta.json" if out_path.endswith(".tsv") else out_path + ".meta.json"
     meta = {
-        "model": "LightGBM (global, tweedie)",
+        "model": f"LightGBM (global, {OBJECTIVE})",
         "train_end": str(train_end.date()),
         "test_start": str(test_start.date()),
         "test_end": str(test_end.date()),
@@ -867,8 +1076,8 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
 def backtest_trailing(df, feats, backtest_days):
     """One-step-ahead holdout over the last `backtest_days` (uses actual lags)."""
     cutoff = df[DATE].max() - pd.Timedelta(days=backtest_days)
-    train = df[df[DATE] <= cutoff].dropna(subset=[f"lag_{max(LAGS)}"])
-    test = df[df[DATE] > cutoff]
+    train = trainable_rows(df[df[DATE] <= cutoff])
+    test = df[(df[DATE] > cutoff) & df[TARGET].notna()]
     val_cut = cutoff - pd.Timedelta(days=backtest_days)
     tr, val = train[train[DATE] <= val_cut], train[train[DATE] > val_cut]
     print(f"\n[backtest] (trailing 1-step) train<= {val_cut.date()} | "
@@ -876,7 +1085,7 @@ def backtest_trailing(df, feats, backtest_days):
     model = train_lgb(tr, feats, val)
     best_iter = model.best_iteration or model.current_iteration()
     y_true = test[TARGET].to_numpy()
-    p_lgb = np.clip(model.predict(test[feats], num_iteration=best_iter), 0, None)
+    p_lgb = predict_units(model, test, feats, best_iter)
     p_sn = seasonal_naive(df[df[DATE] <= cutoff], test, season=7)
     print("\n========== 1-STEP-AHEAD BACKTEST ==========")
     _metric_table(y_true, {"LightGBM (global)": p_lgb, "SeasonalNaive(7)": p_sn})
@@ -888,7 +1097,8 @@ def backtest_trailing(df, feats, backtest_days):
 # 6. Recursive forward forecast (future, beyond all data)
 # --------------------------------------------------------------------------- #
 def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None,
-                    explain=False, explain_path=None, calibrate=False):
+                    explain=False, explain_path=None, calibrate=False,
+                    holiday_calendar=None):
     """Refit on all history, then roll forward `horizon` days recursively.
 
     price_calendar (optional): known/planned price+discount rows for dates
@@ -911,13 +1121,18 @@ def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None
     with no such plan) no longer applies; use it un-recalibrated in that
     case rather than apply a correction measured for a different situation.
     """
-    train_full = df.dropna(subset=[f"lag_{max(LAGS)}"])
+    train_full = trainable_rows(df)
     model = train_lgb(train_full, feats, valid_df=None,
                       num_boost_round=max(best_iter, 200))
     last_day = df[DATE].max()
 
     calibrate_factor = 1.0
-    if calibrate and price_calendar is None:
+    if calibrate and not USE_YEARLY:
+        # The curve was measured on the multi-year Japan backtest; it does not
+        # transfer to a short (<~400-day) history such as the India client's.
+        print("[forecast] --calibrate: skipping MONTHLY_BIAS_CURVE (measured on the "
+              "multi-year Japan history; not valid for this short history)")
+    elif calibrate and price_calendar is None:
         # One MONTHLY_BIAS_CURVE value per ~30-day bucket of the horizon,
         # reused (via recursive_forecast()'s "past the end" clamp) for any
         # day beyond the last bucket.
@@ -933,10 +1148,14 @@ def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None
                             last_day + pd.Timedelta(days=1),
                             last_day + pd.Timedelta(days=horizon), best_iter,
                             price_calendar=price_calendar, explain=explain,
-                            calibrate_factor=calibrate_factor)
+                            calibrate_factor=calibrate_factor,
+                            holiday_calendar=holiday_calendar)
     fc = fc.sort_values(KEY + [DATE])
     fc["forecast_units"] = fc["forecast_units"].round(2)
-    fc.to_csv(out_path, sep="\t", index=False)
+    forecast_output = rename_output_keys(
+        fc[output_key_columns() + [DATE, "forecast_units"]]
+    )
+    forecast_output.to_csv(out_path, sep="\t", index=False)
     print(f"\n[forecast] wrote {len(fc):,} rows ({horizon} days x "
           f"{df[KEY].drop_duplicates().shape[0]} series) -> {out_path}")
     if explain and explain_data is not None:
@@ -946,25 +1165,57 @@ def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None
             json.dump(explain_data, fh)
         print(f"[forecast] wrote per-day explainability -> {ep}")
     print("\nForecast sample:")
-    print(fc.head(10).to_string(index=False))
+    print(forecast_output.head(10).to_string(index=False))
     print_model_weights(model, feats, os.path.join(os.path.dirname(out_path), "model_weights.tsv"))
-    return fc
+    return forecast_output
 
 
 # --------------------------------------------------------------------------- #
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--input", default="/Users/apurv/Downloads/With_Price.tsv",
-                    help="Shipment-level or pre-aggregated TSV")
+    ap.add_argument("--input",
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "with_price.tsv"),
+                    help="Shipment-level or pre-aggregated TSV "
+                         "(defaults to with_price.tsv beside this script)")
     ap.add_argument("--outdir", default=os.path.dirname(os.path.abspath(__file__)),
                     help="Directory for output files")
+    ap.add_argument("--backtest-out", default="backtest_doc_pharma_2026.tsv",
+                    help="Output filename (inside --outdir) for --train-end backtest TSV "
+                         "(defaults to backtest_doc_pharma_2026.tsv)")
     ap.add_argument("--horizon", type=int, default=DEFAULT_HORIZON,
                     help="Forecast horizon in days")
     ap.add_argument("--backtest-days", type=int, default=DEFAULT_BACKTEST_DAYS,
                     help="Holdout window length for backtest")
     ap.add_argument("--no-price", action="store_true",
                     help="Ignore price/discount columns as features")
+    ap.add_argument("--as-of", default=None,
+                    help="Exclude shipment rows after this date and include zero-shipment "
+                         "days through it (YYYY-MM-DD)")
+    ap.add_argument("--start-date", default=None,
+                    help="Exclude shipment rows before this date (YYYY-MM-DD)")
+    ap.add_argument("--missing-empty-days", action="store_true",
+                    help="Treat calendar days with zero shipments across ALL series "
+                         "(data outages) as missing: excluded from training and scoring")
+    ap.add_argument("--no-yearly-features", action="store_true",
+                    help="Drop year-ago lags, yoy_ratio, month, weekofyear, dayofyear "
+                         "(applied automatically when history < ~400 days)")
+    ap.add_argument("--normalize-target", action="store_true",
+                    help="Predict demand relative to each series' trailing 28-day mean "
+                         "(scale-free; lets the model follow strong growth)")
+    ap.add_argument("--refit-full", action="store_true",
+                    help="In --train-end backtests, refit on train+validation after "
+                         "early stopping (useful for short histories)")
+    ap.add_argument("--holiday-detail", action="store_true",
+                    help="Also add per-holiday-name and per-holiday-type one-hot flags")
+    ap.add_argument("--no-holidays", action="store_true",
+                    help="Exclude holiday calendar and holiday-interaction features")
+    ap.add_argument("--holidays",
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "holiday.tsv"),
+                    help="Tab-separated holiday calendar with ship_day, holiday_name, "
+                         "and holiday_type columns (defaults to holiday.tsv beside this script)")
     ap.add_argument("--train-end", default=None,
                     help="Train on data <= this date, recursively backtest all "
                          "data after it (e.g. 2024-12-31 to backtest 2025). "
@@ -977,9 +1228,16 @@ def main():
     ap.add_argument("--known-prices", action="store_true",
                     help="Feed actual test-period prices as a known promo calendar "
                          "during the --train-end backtest (instead of flat carry-forward).")
-    ap.add_argument("--weather", default=None,
-                    help="Path to weather TSV (postal_code, ship_day, temp_*, precip_mm, "
-                         "is_hot, is_cold) to add as exogenous signals. See fetch_weather.py.")
+    ap.add_argument("--weather", default=None, nargs="+",
+                    help="Path(s) to weather-like TSVs keyed by (postal_code, ship_day), joined "
+                         "together (e.g. weather + AQI from fetch_aqi_india.py). Columns: temp_*, precip_mm, "
+                         "is_hot, is_cold) to add as exogenous signals. See fetch_weather.py "
+                         "(Japan) and fetch_weather_india.py (India).")
+    ap.add_argument("--objective", default="tweedie", choices=["tweedie", "poisson"],
+                    help="LightGBM loss (default tweedie, power 1.2; poisson = tweedie power 1.0)")
+    ap.add_argument("--hot-temp", type=float, default=28.0,
+                    help="Max-temperature threshold (C) for the derived heatwave flag "
+                         "(3+ consecutive days at/above it). 28 suits Japan; use ~38 for India.")
     ap.add_argument("--future-prices", default=None,
                     help="Path to a TSV of known/planned price+discount rows for dates within "
                          "the --forecast-future horizon (ASIN/asin, postal_code, ship_day, and "
@@ -1026,26 +1284,91 @@ def main():
                          "ad-spend effect — whether this feature should be default-on "
                          "is a dedicated future validation step once real campaign "
                          "history accumulates, same as --weights/--monotone's history.")
-    ap.add_argument("--grain", choices=["sku-zip", "sku"], default="sku-zip",
-                    help="Training grain: 'sku-zip' (ASIN x postal_code x ship_day, default) "
-                         "or 'sku' (ASIN/SKU x ship_day, summed across postal codes).")
+    ap.add_argument("--grain",
+                    choices=["sku", "zip", "sku-zip", "sku-zip-site", "overall"],
+                    default="sku-zip",
+                    help="Forecast grain: sku (SKU x day), zip (postal x day, all SKUs; "
+                         "lets --weather join per PIN), sku-zip (SKU x postal x day), "
+                         "sku-zip-site (SKU x postal x site x day), or overall (day total).")
     args = ap.parse_args()
+    global OBJECTIVE
+    OBJECTIVE = args.objective
 
-    global KEY, USE_WEIGHTS, USE_MONOTONE
-    KEY = ["ASIN"] if args.grain == "sku" else ["ASIN", "postal_code"]
+    global KEY, USE_WEIGHTS, USE_MONOTONE, USE_HOLIDAYS, HOLIDAY_DETAIL, USE_YEARLY
+    global MISSING_DAYS, NORMALIZE, REFIT_FULL
+    KEY = {
+        "sku": ["ASIN"],
+        "zip": ["postal_code"],
+        "sku-zip": ["ASIN", "postal_code"],
+        "sku-zip-site": ["ASIN", "postal_code", "Site_Code"],
+        "overall": [OVERALL_KEY],
+    }[args.grain]
     USE_WEIGHTS = args.weights
     USE_MONOTONE = args.monotone
-    print(f"[config] grain={args.grain} key={KEY} sample_weights={USE_WEIGHTS} "
-          f"monotone={USE_MONOTONE} jpholiday={'on' if _HAS_JPHOLIDAY else 'OFF'}")
-
+    USE_HOLIDAYS = not args.no_holidays
+    HOLIDAY_DETAIL = args.holiday_detail
+    NORMALIZE = args.normalize_target
+    REFIT_FULL = args.refit_full
+    USE_YEARLY = not args.no_yearly_features
+    os.makedirs(args.outdir, exist_ok=True)
     agg = load_and_aggregate(args.input, use_price=not args.no_price)
-    dense = densify(agg)
+    print(f"[data] {args.input}: ship_day {agg[DATE].min().date()}..{agg[DATE].max().date()} "
+          f"({agg[DATE].nunique()} days with shipments)")
+    print(f"[config] grain={args.grain} key="
+          f"{[display_column_name(column) for column in output_key_columns()] or ['overall']} "
+          f"sample_weights={USE_WEIGHTS} "
+          f"monotone={USE_MONOTONE} holidays={USE_HOLIDAYS}")
+    holiday_calendar = load_holiday_calendar(args.holidays) if USE_HOLIDAYS else None
+    if holiday_calendar is not None:
+        print(f"[holidays] loaded {len(holiday_calendar)} events "
+              f"({holiday_calendar[DATE].min().date()}.."
+              f"{holiday_calendar[DATE].max().date()}) from {args.holidays}")
+    start_date = pd.to_datetime(args.start_date).normalize() if args.start_date else None
+    as_of = pd.to_datetime(args.as_of).normalize() if args.as_of else None
+    if start_date is not None and as_of is not None and start_date > as_of:
+        raise ValueError("--start-date must be on or before --as-of")
+    if start_date is not None or as_of is not None:
+        price_cols = agg.attrs.get("price_cols", [])
+        before = len(agg)
+        date_mask = pd.Series(True, index=agg.index)
+        if start_date is not None:
+            date_mask &= agg[DATE] >= start_date
+        if as_of is not None:
+            date_mask &= agg[DATE] <= as_of
+        agg = agg.loc[date_mask].copy()
+        agg.attrs["price_cols"] = price_cols
+        if agg.empty:
+            raise ValueError("The requested --start-date/--as-of range leaves no shipment rows")
+        print(f"[data] range {agg[DATE].min().date()}..{agg[DATE].max().date()} "
+              f"excluded {before - len(agg):,} out-of-range rows")
+    span_days = (agg[DATE].max() - agg[DATE].min()).days + 1
+    min_yearly_span = max(YEAR_LAGS) + max(ROLL_WINDOWS)
+    if USE_YEARLY and span_days < min_yearly_span:
+        USE_YEARLY = False
+        print(f"[config] history spans only {span_days} days (< {min_yearly_span}): "
+              f"yearly features (year-ago lags, yoy_ratio, month, weekofyear, "
+              f"dayofyear) disabled automatically")
+    dense = densify(agg, end_date=as_of)
+    if args.missing_empty_days:
+        all_days = pd.date_range(agg[DATE].min(), dense[DATE].max(), freq="D")
+        empty = all_days.difference(pd.DatetimeIndex(agg[DATE].unique()))
+        MISSING_DAYS = set(empty)
+        saved_attrs = dict(dense.attrs)
+        dense.loc[dense[DATE].isin(MISSING_DAYS), TARGET] = np.nan
+        dense.attrs.update(saved_attrs)
+        print(f"[missing] {len(empty)} empty day(s) set to NaN target: "
+              f"{[str(d.date()) for d in empty]}")
 
     # Merge weather (exogenous, known by postal_code x day) if provided.
     weather_cols = []
     if args.weather:
-        wx = pd.read_csv(args.weather, sep="\t", dtype={"postal_code": "string"})
-        wx["postal_code"] = wx["postal_code"].str.strip()
+        wx = None
+        for path in args.weather:
+            part = pd.read_csv(path, sep="\t", dtype={"postal_code": "string"})
+            part["postal_code"] = part["postal_code"].str.strip()
+            part["ship_day"] = pd.to_datetime(part["ship_day"]).dt.normalize()
+            wx = part if wx is None else wx.merge(part, on=["postal_code", "ship_day"],
+                                                  how="outer")
         wx[DATE] = pd.to_datetime(wx["ship_day"]).dt.normalize()
         wx = wx.sort_values(["postal_code", DATE])
 
@@ -1055,8 +1378,8 @@ def main():
             g = wx.groupby("postal_code", sort=False)["temp_max"]
             wx["temp_max_roll7"] = g.transform(lambda s: s.rolling(7, min_periods=1).mean())
             wx["temp_max_lag1"] = g.shift(1)
-            # Sustained heat: 3+ consecutive days at/above 28C.
-            hot = (wx["temp_max"] >= 28).astype("float")
+            # Sustained heat: 3+ consecutive days at/above --hot-temp.
+            hot = (wx["temp_max"] >= args.hot_temp).astype("float")
             hot3 = hot.groupby(wx["postal_code"]).transform(
                 lambda s: s.rolling(3, min_periods=3).sum())
             wx["heatwave"] = (hot3 >= 3).fillna(False).astype("int8")
@@ -1105,23 +1428,25 @@ def main():
         print(f"[ad-spend] merged ad_spend_yen ({nonzero:,}/{len(dense):,} rows non-zero) "
               f"from {args.ad_spend}")
 
-    feat_df = add_features(dense)
+    feat_df = add_features(dense, holiday_calendar=holiday_calendar)
     # Preserve metadata that pandas drops across operations.
     feat_df.attrs["price_cols"] = dense.attrs.get("price_cols", [])
     feat_df.attrs["weather_cols"] = weather_cols
     feat_df.attrs["origin"] = dense.attrs.get("origin", dense[DATE].min())
     feats = feature_columns(feat_df)
-    print(f"[features] {len(feats)} features: {feats}")
+    print(f"[features] {len(feats)} features: "
+          f"{[display_column_name(feature) for feature in feats]}")
 
     if args.best_iter is not None:
         best_iter = args.best_iter
         print(f"[config] skipping backtest — using given --best-iter {best_iter}")
     elif args.train_end:
-        bt_path = os.path.join(args.outdir, "backtest_2025.tsv")
+        bt_path = os.path.join(args.outdir, args.backtest_out)
         best_iter = backtest_period(feat_df, feats, args.train_end, bt_path,
                                     refresh_days=args.refresh_days,
                                     known_prices=args.known_prices,
-                                    calibrate=args.calibrate)
+                                    calibrate=args.calibrate,
+                                    holiday_calendar=holiday_calendar)
     else:
         best_iter = backtest_trailing(feat_df, feats, args.backtest_days)
 
@@ -1130,17 +1455,31 @@ def main():
         if args.future_prices:
             future_price_cal = pd.read_csv(args.future_prices, sep="\t",
                                            dtype={"asin": "string", "postal_code": "string",
-                                                  "ASIN": "string"})
+                                                  "ASIN": "string", "site_code": "string",
+                                                  "Site_Code": "string"})
             future_price_cal.columns = [c.strip() for c in future_price_cal.columns]
             if "asin" in future_price_cal.columns and "ASIN" not in future_price_cal.columns:
                 future_price_cal = future_price_cal.rename(columns={"asin": "ASIN"})
+            if "site_code" in future_price_cal.columns and "Site_Code" not in future_price_cal.columns:
+                future_price_cal = future_price_cal.rename(columns={"site_code": "Site_Code"})
             future_price_cal[DATE] = pd.to_datetime(future_price_cal[DATE], errors="coerce").dt.normalize()
-            for c in KEY:
+            missing_keys = [column for column in output_key_columns()
+                            if column not in future_price_cal.columns]
+            if missing_keys:
+                raise ValueError(f"--future-prices input is missing grain columns: {missing_keys}")
+            for c in output_key_columns():
                 future_price_cal[c] = future_price_cal[c].astype("string").str.strip()
+            if OVERALL_KEY in KEY:
+                future_price_cal[OVERALL_KEY] = "overall"
             for c in ("avg_our_price", "avg_discount_amt"):
                 if c in future_price_cal.columns:
                     future_price_cal[c] = pd.to_numeric(future_price_cal[c], errors="coerce")
             future_price_cal = future_price_cal.dropna(subset=[DATE] + KEY, how="any")
+            price_columns = [c for c in ("avg_our_price", "avg_discount_amt")
+                             if c in future_price_cal.columns]
+            if OVERALL_KEY in KEY and price_columns:
+                future_price_cal = future_price_cal.groupby(
+                    KEY + [DATE], as_index=False)[price_columns].mean()
             print(f"[future-prices] loaded {len(future_price_cal):,} planned price/discount rows "
                   f"from {args.future_prices}")
 
@@ -1158,7 +1497,8 @@ def main():
         out_path = os.path.join(args.outdir, "forecast_output.tsv")
         forecast_future(feat_df, feats, args.horizon, best_iter, out_path,
                         price_calendar=future_price_cal, explain=args.explain,
-                        calibrate=args.calibrate)
+                        calibrate=args.calibrate,
+                        holiday_calendar=holiday_calendar)
 
 
 if __name__ == "__main__":

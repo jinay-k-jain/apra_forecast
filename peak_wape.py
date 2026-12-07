@@ -65,7 +65,9 @@ def main():
                     help="Peak if actual >= mult * series mean daily demand")
     args = ap.parse_args()
 
-    df = pd.read_csv(args.input, sep="\t", parse_dates=["ship_day"])
+    df = pd.read_csv(args.input, sep="\t", parse_dates=["ship_day"],
+                     dtype={"postal_code": str})
+    df = df.rename(columns={"SKU": "ASIN"})  # India client files label the product SKU
 
     # Per-series mean daily demand over the backtest window (actuals only).
     series_mean = df.groupby(KEY)["actual_units"].transform("mean")

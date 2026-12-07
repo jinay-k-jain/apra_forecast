@@ -40,10 +40,11 @@ def report(df, group, label):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default=os.path.join(HERE, "backtest_2025.tsv"))
+    ap.add_argument("--input", default=os.path.join(HERE, "backtest_doc_pharma_2026.tsv"))
     args = ap.parse_args()
 
     df = pd.read_csv(args.input, sep="\t", parse_dates=["ship_day"])
+    sku_col = "SKU" if "SKU" in df.columns else "ASIN"
     tot_a = df["actual_units"].sum()
     tot_f = df["forecast_units"].sum()
     print(f"Backtest: {df['ship_day'].min().date()}..{df['ship_day'].max().date()} | "
@@ -52,11 +53,13 @@ def main():
     print(f"{'Level':<42}{'WAPE':>8}{'Bias':>9}{'#rows':>12}")
     print("-" * 71)
     # 1. Overall daily total (across all ASINs and ZIPs)
-    report(df, ["ship_day"], "1. Overall daily total (all ASIN+ZIP)")
-    # 2. SKU level (ASIN x day, across ZIPs)
-    report(df, ["ASIN", "ship_day"], "2. SKU level  (ASIN x day, no ZIP)")
+    report(df, ["ship_day"], f"1. Overall daily total (all {sku_col}+ZIP)")
+    # 2. SKU level (SKU/ASIN x day, across ZIPs)
+    if sku_col in df.columns:
+        report(df, [sku_col, "ship_day"], f"2. SKU level  ({sku_col} x day, no ZIP)")
     # 3. SKU-ZIP level (native grain)
-    report(df, ["ASIN", "postal_code", "ship_day"], "3. SKU-ZIP level (ASIN x ZIP x day)")
+    if sku_col in df.columns and "postal_code" in df.columns:
+        report(df, [sku_col, "postal_code", "ship_day"], f"3. SKU-ZIP level ({sku_col} x ZIP x day)")
     print("-" * 71)
     print("Bias = (sum forecast - sum actual) / sum actual  (+ = over-forecast)")
 
