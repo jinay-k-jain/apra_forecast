@@ -1,0 +1,40 @@
+{
+  "Comment": "Run both forecasts in parallel, then publish the combined files. Replace FUNCTION_ARN.",
+  "StartAt": "Forecasts",
+  "States": {
+    "Forecasts": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "Client",
+          "States": {
+            "Client": {
+              "Type": "Task",
+              "Resource": "FUNCTION_ARN",
+              "Parameters": {"step": "forecast", "pipeline": "client"},
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "Demand",
+          "States": {
+            "Demand": {
+              "Type": "Task",
+              "Resource": "FUNCTION_ARN",
+              "Parameters": {"step": "forecast", "pipeline": "demand"},
+              "End": true
+            }
+          }
+        }
+      ],
+      "Next": "Combine"
+    },
+    "Combine": {
+      "Type": "Task",
+      "Resource": "FUNCTION_ARN",
+      "Parameters": {"step": "combine", "as_of.$": "$[0].as_of"},
+      "End": true
+    }
+  }
+}

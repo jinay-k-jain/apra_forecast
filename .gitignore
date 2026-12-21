@@ -1,5 +1,4 @@
 .venv/
-venv2/
 __pycache__/
 *.pyc
 *.egg-info/
@@ -17,3 +16,8 @@ outputs/*
 !outputs/backtest_2025.meta.json
 !outputs/wape_report.html
 data/external/geonames_in/
+
+# Internal notes with client business details (the GitHub repos are public)
+reports/
+research_notes/
+build_inventory_opening.py

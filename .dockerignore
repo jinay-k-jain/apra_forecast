@@ -1,0 +1,9 @@
+# Send only what deploy/Dockerfile copies, so client data can never enter the image.
+*
+!deploy/requirements.txt
+!forecast.py
+!mem_utils.py
+!baseline.py
+!combine_forecast.py
+!lambda_handler.py
+!data/external/holiday.tsv

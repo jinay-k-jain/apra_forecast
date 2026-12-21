@@ -44,6 +44,8 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 import lightgbm as lgb
 
+from mem_utils import reduce_mem_usage
+
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
@@ -52,6 +54,40 @@ OVERALL_KEY = "__overall"
 TARGET = "shipment_units"
 DATE = "ship_day"
 PRODUCT_ID_OUTPUT_NAME = "ASIN"
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Set by --train-min-stock: SKU x site x day rows left out of training (stockout days).
+STOCKOUT_IDX: pd.MultiIndex | None = None
+FEATURE_CACHE_DIR = os.path.join(HERE, "forecast_runs", "feature_cache")
+# Arguments that only affect what is done with the features, not the features themselves.
+_CACHE_IGNORE_ARGS = {"outdir", "backtest_out", "refresh_days", "best_iter", "explain",
+                      "no_feature_cache", "feature_cache_dir",
+                      "train_min_stock", "train_stock_file"}
+
+
+def feature_cache_path(args) -> str:
+    """Cache file for the feature frame, keyed on everything that can change it.
+
+    The key covers every other CLI argument, the size and mtime of every input file an
+    argument points to, and the source of forecast.py and mem_utils.py. Changing the data,
+    a flag or the feature code therefore builds a new cache entry automatically.
+    """
+    import hashlib
+    h = hashlib.sha256()
+    for name in sorted(vars(args)):
+        if name in _CACHE_IGNORE_ARGS:
+            continue
+        value = getattr(args, name)
+        h.update(f"{name}={value!r};".encode())
+        for v in (value if isinstance(value, (list, tuple)) else [value]):
+            if isinstance(v, str) and os.path.isfile(v):
+                st = os.stat(v)
+                h.update(f"{os.path.abspath(v)}:{st.st_size}:{st.st_mtime_ns};".encode())
+    for src in ("forecast.py", "mem_utils.py"):
+        with open(os.path.join(HERE, src), "rb") as fh:
+            h.update(fh.read())
+    return os.path.join(args.feature_cache_dir, f"features_{h.hexdigest()[:16]}.pkl")
 
 
 def output_key_columns() -> list[str]:
@@ -76,12 +112,83 @@ LAGS = [1, 2, 3, 7, 14, 21, 28]
 # the YoY growth trend that short lags + dayofyear cannot reconstruct well.
 YEAR_LAGS = [364, 365, 371]
 ROLL_WINDOWS = [7, 14, 28]
+# --far-lags (opt-in, from the M5 LightGBM setup): lags 29-34 and rolling means whose
+# window ends 28/35/42 days back (rmean_<shift>_<window>). They anchor the recursive
+# forecast to older actuals once the short lags are built from the model's own output.
+FAR_LAGS = [29, 30, 31, 32, 33, 34]
+FAR_ROLLS = [(28, 7), (28, 28), (35, 7), (35, 28), (42, 7), (42, 28)]
+USE_FAR = False
 DEFAULT_HORIZON = 28          # days to forecast forward
 DEFAULT_BACKTEST_DAYS = 28    # length of the holdout window
 
 # Holiday / calendar features derived from the India holiday TSV.
 HOLIDAY_COLS = ["is_holiday", "is_holiday_eve", "is_holiday_next",
                 "days_to_holiday", "days_from_holiday"]
+# Seasonal window flags from the original (Japan) pipeline, kept for the baseline
+# kept from the reference run rec_r28c (--season-flags). Golden Week and Obon do not
+# exist in India and are fixed at 0, as in that run; the New Year window is real.
+SEASON_COLS = ["is_golden_week", "is_obon", "is_year_end_new_year"]
+USE_SEASON = False
+FORCE_YEARLY = False   # --force-yearly: keep yearly features on short histories
+
+# Payday / long-weekend features (opt-in: --paydays, --long-weekends).
+PAYDAY_COLS = ["is_payday", "workdays_since_payday", "days_to_month_end"]
+LONG_WEEKEND_COLS = ["off_run_len", "is_long_weekend", "is_bridge_day",
+                     "long_weekend_eve", "long_weekend_next"]
+USE_PAYDAY = False
+USE_LONG_WEEKEND = False
+
+# Growth features (opt-in, each separately: --momentum, --pin-growth,
+# --recency-halflife).
+MOMENTUM_COLS = ["ratio_7_28", "ratio_14_28", "ratio_28_56"]
+PIN_GROWTH_COLS = ["pins_active_28", "pins_new_28", "pins_new_share_28", "pins_growth"]
+PIN_LAG = 28          # PIN features only use sales at least this many days old
+USE_MOMENTUM = False
+PIN_DAILY: pd.DataFrame | None = None   # date-indexed PIN_GROWTH_COLS, built in main()
+RECENCY_HALFLIFE: float | None = None
+
+# Stock features (opt-in: --stock stock_total_daily.tsv from build_inventory.py).
+# Each day's row holds the value at the END OF THE PREVIOUS DAY. During a forecast
+# block they are exogenous and carried forward from the last known day (like price
+# without --known-prices), or with --stock-future zero the out-of-stock share is set
+# to 0, i.e. the model forecasts demand as if everything were in stock.
+STOCK_FEATURES = ["oos_demand_share", "stock_cover_days"]
+STOCK_COLS: list[str] = []
+STOCK_FUTURE = "hold"
+
+# Per-series receipt / stock features (opt-in: --receipts-feat receipts.tsv, grain
+# sku-zip with postal_code = site). Raw columns: rec (units received that day),
+# rec_cum (cumulative received), ship_cum (cumulative shipped). ship_cum is rebuilt
+# from the model's own predictions during a forecast block. REC_MODE "known" feeds
+# test-period receipts as a known calendar (needs planned inbound / POs in
+# production); "past" assumes no receipts after the origin.
+REC_RAW = ["rec", "rec_cum"]
+REC_FEATS = ["rec_today", "rec_7", "rec_28", "rec_cum", "days_since_rec", "stock_proxy"]
+USE_REC = False
+REC_MODE = "known"
+# Stock on hand at the start of the day, per series (opt-in: --inventory, grain sku-zip
+# with postal_code = site). The raw column inv_end is end-of-day stock; during a forecast
+# block it is depleted by the model's own predictions, with no inbound assumed.
+USE_INV = False
+# --inventory flow / forward: stock also rises with deliveries (the rec column). inv_end
+# then holds the unfloored balance, and the features see it floored at 0. Adds:
+INV_FLOW = False
+INV_FLOW_FEATS = ["is_stockout", "days_of_supply", "instock_rate_28",
+                  "last_rec_qty", "rec_90", "days_since_first_rec"]
+REC_SHIP_ACTUAL = False   # --stock-proxy-actual: LEAKY test-only diagnostic
+# Product clusters (opt-in: --clusters, from build_clusters.py). Static labels per
+# series plus cluster-level demand features (average units per series per day over
+# the cluster, and the cluster's share of series-days with a sale), from the
+# previous days only.
+CLUSTER_COLS = ["cluster", "form", "demand_class"]
+CLUSTER_FEATS = ["grp_mean_7", "grp_mean_28", "grp_active_28"]
+USE_CLUSTERS = False
+# --lag-prices: price/discount features use only the last sale price known at the end of
+# the previous day (empty before a series' first sale), so they do not leak the target.
+LAG_PRICE = False
+LAG_PRICE_NAMES = {"avg_our_price": "last_our_price", "avg_discount_amt": "last_discount_amt"}
+DENSIFY_ALL = False   # --densify-all: every series zero-filled from the first data day
+MIN_ROUNDS = 0        # --min-rounds: retrain with at least this many rounds
 
 # Peak-anticipation feature names. Created in add_features when their inputs
 # are present; feature_columns includes only those actually built. These target
@@ -212,14 +319,16 @@ def densify(agg: pd.DataFrame, end_date: pd.Timestamp | None = None) -> pd.DataF
     for key_vals, g in agg.groupby(KEY, sort=False):
         if not isinstance(key_vals, tuple):
             key_vals = (key_vals,)
-        series_idx = pd.date_range(g[DATE].min(), end, freq="D", name=DATE)
+        series_idx = pd.date_range(start if DENSIFY_ALL else g[DATE].min(), end, freq="D",
+                                   name=DATE)
         g = g.set_index(DATE).reindex(series_idx)
         g[TARGET] = g[TARGET].fillna(0.0)
         for col, val in zip(KEY, key_vals):
             g[col] = val
         if price_cols:
             # Price persists on no-ship days; forward/back fill then default.
-            g[price_cols] = g[price_cols].ffill().bfill()
+            # (bfill looks ahead: it gives days before the first sale a later price.)
+            g[price_cols] = g[price_cols].ffill() if LAG_PRICE else g[price_cols].ffill().bfill()
         frames.append(g.reset_index())
 
     dense = pd.concat(frames, ignore_index=True)
@@ -323,6 +432,94 @@ def _build_holiday_features(
     return pd.concat([out, feat], axis=1)
 
 
+def _build_workday_features(
+    dates: pd.Series | pd.DatetimeIndex,
+    holiday_calendar: pd.DataFrame | None,
+) -> pd.DataFrame:
+    """Payday and long-weekend features, derived from dates alone.
+
+    Days off = Saturday, Sunday and every date in the holiday calendar; every
+    other day is a working day. All features are known in advance, so they are
+    valid for the recursive forecast.
+      payday: salaries land on the last working day of the month (moved back
+              past weekends/holidays when month-end is a day off).
+      long weekend: a run of >= 3 consecutive days off; a bridge day is a single
+              working day with days off on both sides.
+    """
+    uniq = pd.DatetimeIndex(sorted(pd.unique(dates)))
+    # Pad so runs, month-ends and paydays near the edges are computed correctly.
+    span = pd.date_range(uniq.min() - pd.Timedelta(days=45),
+                         uniq.max() + pd.Timedelta(days=45), freq="D")
+    holidays = set() if holiday_calendar is None else set(holiday_calendar[DATE])
+    off = pd.Series(
+        [(d.dayofweek >= 5) or (d in holidays) for d in span], index=span)
+
+    # Length of the run of consecutive days off containing each day (0 = workday).
+    run_id = (off != off.shift()).cumsum()
+    run_len = off.groupby(run_id).transform("size").where(off, 0)
+    is_long = run_len >= 3
+    is_bridge = (~off) & off.shift(1, fill_value=False) & off.shift(-1, fill_value=False)
+    # Working day immediately before / after a long weekend.
+    lw_eve = (~off) & is_long.shift(-1, fill_value=False)
+    lw_next = (~off) & is_long.shift(1, fill_value=False)
+
+    work = span[~off.to_numpy()]
+    paydays = set(pd.Series(work).groupby(work.to_period("M")).max())
+    is_payday = pd.Series([d in paydays for d in span], index=span)
+    # Working days elapsed since the most recent payday (0 on payday).
+    workday_count = (~off).cumsum()
+    last_payday_count = workday_count.where(is_payday).ffill()
+    wd_since = (workday_count - last_payday_count).clip(upper=31)
+
+    out = pd.DataFrame({
+        DATE: span,
+        "is_payday": is_payday.astype("int8").to_numpy(),
+        "workdays_since_payday": wd_since.to_numpy(),
+        "days_to_month_end": (span.days_in_month - span.day).to_numpy(),
+        "off_run_len": run_len.to_numpy(),
+        "is_long_weekend": is_long.astype("int8").to_numpy(),
+        "is_bridge_day": is_bridge.astype("int8").to_numpy(),
+        "long_weekend_eve": lw_eve.astype("int8").to_numpy(),
+        "long_weekend_next": lw_next.astype("int8").to_numpy(),
+    })
+    return out[out[DATE].isin(uniq)].reset_index(drop=True)
+
+
+def build_pin_growth(input_path: str, as_of: pd.Timestamp | None) -> pd.DataFrame:
+    """Daily PIN-reach features from the raw sales file, lagged by PIN_LAG days.
+
+    For day t, using only sales in [t-PIN_LAG-27, t-PIN_LAG]:
+      pins_active_28    distinct PINs with a sale in that 28-day window
+      pins_new_28       PINs whose first-ever sale falls in that window
+      pins_new_share_28 pins_new_28 / pins_active_28
+      pins_growth       pins_active_28 / the same count 28 days earlier
+    The lag makes them known for every day of a forecast block of <= PIN_LAG days.
+    """
+    raw = pd.read_csv(input_path, sep="\t", dtype={"postal_code": "string"})
+    raw.columns = [c.strip() for c in raw.columns]
+    unit_col = "shipped_units" if "shipped_units" in raw.columns else TARGET
+    raw[DATE] = parse_ship_days(raw[DATE], input_path)
+    raw["postal_code"] = raw["postal_code"].str.strip()
+    raw = raw[pd.to_numeric(raw[unit_col], errors="coerce") > 0].dropna(subset=[DATE, "postal_code"])
+    if as_of is not None:
+        raw = raw[raw[DATE] <= as_of]
+    days = pd.date_range(raw[DATE].min(), raw[DATE].max() + pd.Timedelta(days=PIN_LAG + 60), freq="D")
+    # Day x PIN activity matrix (small: ~1 year x ~1.2k PINs).
+    act = (raw.groupby([DATE, "postal_code"]).size().unstack(fill_value=0) > 0).reindex(days, fill_value=False)
+    first = raw.groupby("postal_code")[DATE].min()
+    new_per_day = first.value_counts().reindex(days, fill_value=0)
+    active_28 = act.astype("int8").rolling(28, min_periods=1).max().sum(axis=1)
+    new_28 = new_per_day.rolling(28, min_periods=1).sum()
+    out = pd.DataFrame({
+        "pins_active_28": active_28,
+        "pins_new_28": new_28,
+        "pins_new_share_28": new_28 / active_28.clip(lower=1),
+        "pins_growth": (active_28 + 1) / (active_28.shift(28) + 1),
+    }).shift(PIN_LAG)
+    out.index.name = DATE
+    return out.reset_index()
+
+
 def _group_roll(values: pd.Series, gid: np.ndarray, shift: int, window: int,
                 how: str, min_periods: int = 1) -> pd.Series:
     """Per-series values.shift(shift).rolling(window).<how>(), vectorised.
@@ -353,6 +550,11 @@ def add_features(
     # Lag features (short-horizon autocorrelation + weekly cycle).
     for lag in LAGS:
         df[f"lag_{lag}"] = grp.shift(lag)
+    if USE_FAR:
+        for lag in FAR_LAGS:
+            df[f"lag_{lag}"] = grp.shift(lag)
+        for s, w in FAR_ROLLS:
+            df[f"rmean_{s}_{w}"] = _group_roll(y, gid, s, w, "mean")
 
     # Yearly-seasonality lags: same day/week one year back (prior-year actuals).
     if USE_YEARLY:
@@ -403,6 +605,32 @@ def add_features(
         holiday_cols = [column for column in hol.columns if column != DATE]
         df = df.merge(hol, on=DATE, how="left")
 
+    df = df.drop(columns=[c for c in SEASON_COLS if c in df.columns])
+    if USE_SEASON:
+        df["is_golden_week"] = 0
+        df["is_obon"] = 0
+        dd = df[DATE].dt
+        df["is_year_end_new_year"] = (((dd.month == 12) & (dd.day >= 28))
+                                      | ((dd.month == 1) & (dd.day <= 5))).astype("int8")
+
+    # Growth features (opt-in). Drop stale copies first.
+    df = df.drop(columns=[c for c in MOMENTUM_COLS + PIN_GROWTH_COLS if c in df.columns])
+    if USE_MOMENTUM:
+        # Scale-free momentum: recent level vs longer level (>1 = accelerating).
+        roll_56 = _group_roll(y, gid, 1, 56, "mean")
+        df["ratio_7_28"] = (df["roll_mean_7"] + 1.0) / (df["roll_mean_28"] + 1.0)
+        df["ratio_14_28"] = (df["roll_mean_14"] + 1.0) / (df["roll_mean_28"] + 1.0)
+        df["ratio_28_56"] = (df["roll_mean_28"] + 1.0) / (roll_56 + 1.0)
+    if PIN_DAILY is not None:
+        df = df.merge(PIN_DAILY, on=DATE, how="left")
+
+    # Payday / long-weekend features (opt-in). Drop stale copies first.
+    df = df.drop(columns=[c for c in PAYDAY_COLS + LONG_WEEKEND_COLS if c in df.columns])
+    if USE_PAYDAY or USE_LONG_WEEKEND:
+        wd = _build_workday_features(df[DATE], holiday_calendar)
+        keep = (PAYDAY_COLS if USE_PAYDAY else []) + (LONG_WEEKEND_COLS if USE_LONG_WEEKEND else [])
+        df = df.merge(wd[[DATE] + keep], on=DATE, how="left")
+
     # --- Peak-anticipation features --------------------------------------- #
     # Target the high-demand days the model under-forecasts. Drop any stale
     # copies first so re-running on a feature frame stays clean.
@@ -410,8 +638,11 @@ def add_features(
     # Demand burstiness: recent 7-day peak relative to 28-day level.
     df["burstiness"] = (df["roll_max_7"] + 1.0) / (df["roll_mean_28"] + 1.0)
     if {"avg_discount_amt", "avg_our_price"}.issubset(df.columns):
-        disc = df["avg_discount_amt"].fillna(0.0)
-        price = df["avg_our_price"].astype(float)
+        if LAG_PRICE:
+            for raw_col, lag_col in LAG_PRICE_NAMES.items():
+                df[lag_col] = df[raw_col].astype(float).groupby(gid).shift(1)
+        disc = df["last_discount_amt" if LAG_PRICE else "avg_discount_amt"].fillna(0.0)
+        price = df["last_our_price" if LAG_PRICE else "avg_our_price"].astype(float)
         # Promo depth: discount as a fraction of list (price + discount).
         df["discount_frac"] = disc / (price.abs() + disc.abs() + 1e-6)
         # Promo intensity: today's discount vs the series' trailing-28d discount.
@@ -426,6 +657,53 @@ def add_features(
             df["promo_x_hot"] = df["discount_frac"] * df["is_hot"].fillna(0.0)
     if "is_hot" in df.columns:
         df["hot_x_weekend"] = df["is_hot"].fillna(0.0) * df["is_weekend"]
+
+    df = df.drop(columns=[c for c in CLUSTER_FEATS if c in df.columns])
+    if USE_CLUSTERS:
+        g = (df.assign(_sold=df[TARGET].gt(0).astype("float64").where(df[TARGET].notna()))
+             .groupby(["cluster", DATE], observed=True)
+             .agg(_u=(TARGET, "sum"), _n=(TARGET, "size"), _a=("_sold", "mean"))
+             .reset_index().sort_values(["cluster", DATE]))
+        g["_m"] = g["_u"] / g["_n"]
+        cid = g.groupby("cluster", observed=True).ngroup().to_numpy()
+        g["grp_mean_7"] = _group_roll(g["_m"], cid, 1, 7, "mean").to_numpy()
+        g["grp_mean_28"] = _group_roll(g["_m"], cid, 1, 28, "mean").to_numpy()
+        g["grp_active_28"] = _group_roll(g["_a"], cid, 1, 28, "mean").to_numpy()
+        df = df.merge(g[["cluster", DATE] + CLUSTER_FEATS], on=["cluster", DATE], how="left")
+        for c in CLUSTER_COLS:
+            df[c] = df[c].astype("category")
+
+    if USE_REC:
+        rec = df["rec"].fillna(0.0)
+        df["rec_today"] = rec
+        df["rec_7"] = _group_roll(rec, gid, 0, 7, "sum", min_periods=1)
+        df["rec_28"] = _group_roll(rec, gid, 0, 28, "sum", min_periods=1)
+        # Days since the last receipt, capped at 60 (the recursive buffer is ~61 days).
+        last = df[DATE].where(rec > 0).groupby(gid).ffill()
+        df["days_since_rec"] = (df[DATE] - last).dt.days.clip(upper=60).fillna(60)
+        # Stock proxy: cumulative received - cumulative shipped, end of previous day.
+        net = df["rec_cum"] - df["ship_cum"]
+        df["stock_proxy"] = net.groupby(gid).shift(1)
+
+    if USE_INV:
+        df["inv_start_raw"] = df["inv_end"].groupby(gid).shift(1)
+        df["inventory_units"] = (df["inv_start_raw"].clip(lower=0) if INV_FLOW
+                                 else df["inv_start_raw"])
+    if USE_INV and INV_FLOW:
+        # All known at the start of the day, except deliveries, which follow --receipts-mode.
+        inv, rec = df["inventory_units"], df["rec"].fillna(0.0)
+        df["is_stockout"] = (inv <= 0).astype("float64").where(inv.notna())
+        rate = df["roll_mean_28"].fillna(0.0)
+        cover = (inv / rate.where(rate > 0)).clip(upper=365)
+        df["days_of_supply"] = cover.fillna(365.0).where(inv > 0, 0.0).where(inv.notna())
+        df["instock_rate_28"] = _group_roll((inv > 0).astype("float64").where(inv.notna()),
+                                            gid, 0, 28, "mean")
+        df["last_rec_qty"] = rec.where(rec > 0).groupby(gid).ffill().fillna(0.0)
+        df["rec_90"] = _group_roll(rec, gid, 0, 90, "sum")
+        # Days since the first delivery, capped at 120; -1 before any delivery.
+        first = df[DATE].where(rec > 0).groupby(gid).transform("min")
+        age = (df[DATE] - first).dt.days
+        df["days_since_first_rec"] = age.where(age >= 0).clip(upper=120).fillna(-1)
 
     # Categorical keys for the global model.
     for c in KEY:
@@ -446,6 +724,25 @@ def add_features(
     return df
 
 
+def asof_inventory_end(dense: pd.DataFrame, cutoff) -> pd.Series:
+    """End-of-day stock per series without using any data after `cutoff` for rows up to it.
+
+    Same method as inventory.tsv (count back from one known stock level, adding back units
+    sold, ignoring inbound), but starting from the stock the records show at the cutoff
+    (received - shipped, floored at 0) instead of the 26 Nov 2026 snapshot. Rows after the
+    cutoff hold received - shipped up to that day; a forecast block only reads the value
+    of the day before it starts. Needs rec_cum / ship_cum (--receipts-feat).
+    """
+    cutoff = pd.Timestamp(cutoff).normalize()
+    on_hand = (dense["rec_cum"] - dense["ship_cum"]).clip(lower=0)
+    keys = [dense[c].astype("string") for c in KEY]
+    at = dense[DATE] == cutoff
+    stock_at = on_hand.where(at).groupby(keys).transform("max").fillna(0.0)
+    shipped_at = dense["ship_cum"].where(at).groupby(keys).transform("max").fillna(0.0)
+    back = stock_at + shipped_at - dense["ship_cum"]
+    return back.where(dense[DATE] <= cutoff, on_hand)
+
+
 def predict_units(model, frame: pd.DataFrame, feats, best_iter) -> np.ndarray:
     """Model prediction converted to units (undoes --normalize-target)."""
     pred = np.clip(model.predict(frame[feats], num_iteration=best_iter), 0, None)
@@ -459,6 +756,8 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
     weather_cols = df.attrs.get("weather_cols", [])
     feats = (
         [f"lag_{l}" for l in LAGS]
+        + ([f"lag_{l}" for l in FAR_LAGS] + [f"rmean_{s}_{w}" for s, w in FAR_ROLLS]
+           if USE_FAR else [])
         + ([f"lag_{l}" for l in YEAR_LAGS] + ["ly_week_mean", "yoy_ratio"]
            if USE_YEARLY else [])
         + [f"roll_mean_{w}" for w in ROLL_WINDOWS]
@@ -469,11 +768,21 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
         + (["month", "weekofyear", "dayofyear"] if USE_YEARLY else [])
         + ["time_idx"]
         + (df.attrs.get("holiday_cols", []) if USE_HOLIDAYS else [])
+        + (SEASON_COLS if USE_SEASON else [])
+        + (PAYDAY_COLS if USE_PAYDAY else [])
+        + (LONG_WEEKEND_COLS if USE_LONG_WEEKEND else [])
+        + (MOMENTUM_COLS if USE_MOMENTUM else [])
+        + (PIN_GROWTH_COLS if PIN_DAILY is not None else [])
         + [c for c in PEAK_COLS
            if c in df.columns and (USE_HOLIDAYS or c != "promo_x_holiday_eve")]
         + output_key_columns()
-        + price_cols
+        + ([LAG_PRICE_NAMES.get(c, c) for c in price_cols] if LAG_PRICE else price_cols)
         + weather_cols
+        + STOCK_COLS
+        + (REC_FEATS if USE_REC else [])
+        + (["inventory_units"] if USE_INV else [])
+        + (INV_FLOW_FEATS if USE_INV and INV_FLOW else [])
+        + (CLUSTER_COLS + CLUSTER_FEATS if USE_CLUSTERS else [])
     )
     if NORMALIZE:
         feats = [f"n_{c}" if c.startswith(LEVEL_PREFIXES) else c
@@ -556,7 +865,7 @@ USE_YEARLY = True
 NORMALIZE = False
 REFIT_FULL = False       # --refit-full: refit on train+val after early stopping
 SCALE_EPS = 0.05
-LEVEL_PREFIXES = ("lag_", "roll_mean_", "roll_std_", "roll_max_", "ly_week_mean")
+LEVEL_PREFIXES = ("lag_", "roll_mean_", "roll_std_", "roll_max_", "ly_week_mean", "rmean_")
 # Days with no shipments at all in any series (data outages) — their target
 # is set to NaN: excluded from training labels and from backtest scoring.
 MISSING_DAYS: set = set()
@@ -568,7 +877,34 @@ def trainable_rows(df: pd.DataFrame) -> pd.DataFrame:
     every row whose lag window touches a missing/outage day)."""
     first = df.groupby(KEY, sort=False)[DATE].transform("min")
     age = (df[DATE] - first).dt.days
-    return df[df[TARGET].notna() & (age >= max(LAGS))]
+    keep = df[TARGET].notna() & (age >= max(LAGS))
+    if STOCKOUT_IDX is not None:
+        out = pd.MultiIndex.from_frame(df[KEY + [DATE]].astype({c: "string" for c in KEY})
+                                       ).isin(STOCKOUT_IDX)
+        dropped = int((keep & out).sum())
+        keep &= ~out
+        print(f"[train-stock] dropped {dropped:,} stockout rows, training on {int(keep.sum()):,}")
+    return df[keep]
+
+
+def load_stockout_index(path: str, min_stock: float) -> pd.MultiIndex:
+    """(ASIN, postal_code, ship_day) rows whose available stock that day is below min_stock.
+
+    Available stock = inventory_start + inbound from inventory.tsv. Only valid at the
+    SKU x site grain (postal_code = Site_Code), which is what baseline.py runs.
+    """
+    if KEY != ["ASIN", "postal_code"]:
+        raise SystemExit("--train-min-stock needs --grain sku-zip with postal_code = Site_Code")
+    iv = pd.read_csv(path, sep="\t", dtype={"SKU": "string", "site_code": "string"},
+                     usecols=["date", "site_code", "SKU", "inbound", "inventory_start"])
+    low = iv[(iv["inventory_start"] + iv["inbound"]) < min_stock]
+    idx = pd.MultiIndex.from_arrays(
+        [low["SKU"].str.strip(), low["site_code"].str.strip(),
+         pd.to_datetime(low["date"]).dt.normalize()],
+        names=KEY + [DATE])
+    print(f"[train-stock] {len(idx):,} of {len(iv):,} SKU x site x days have stock < {min_stock:g} "
+          f"(from {path}); they are left out of training only")
+    return idx
 
 
 def _monotone_constraints(feats: list[str]) -> list[int]:
@@ -585,7 +921,11 @@ def _sample_weights(train_df: pd.DataFrame) -> np.ndarray:
     aligns the loss with the evaluation metric without letting a few huge
     series dominate entirely (sqrt damping)."""
     series_mean = train_df.groupby(KEY)[TARGET].transform("mean")
-    w = np.sqrt(series_mean.to_numpy() + 1e-6)
+    w = np.sqrt(series_mean.to_numpy() + 1e-6) if USE_WEIGHTS else np.ones(len(train_df))
+    if RECENCY_HALFLIFE:
+        # Exponential decay: a row RECENCY_HALFLIFE days older counts half as much.
+        age = (train_df[DATE].max() - train_df[DATE]).dt.days.to_numpy()
+        w = w * 0.5 ** (age / RECENCY_HALFLIFE)
     # Normalize to mean 1 for stable learning rates.
     return w / w.mean()
 
@@ -615,21 +955,25 @@ def lgb_params(monotone=None) -> dict:
     return p
 
 
+def _categorical(feats):
+    return output_key_columns() + [c for c in CLUSTER_COLS if USE_CLUSTERS and c in feats]
+
+
 def train_lgb(train_df, feats, valid_df=None, num_boost_round=1500):
     monotone = _monotone_constraints(feats) if USE_MONOTONE else None
-    weights = _sample_weights(train_df) if USE_WEIGHTS else None
+    weights = _sample_weights(train_df) if USE_WEIGHTS or RECENCY_HALFLIFE else None
     label = train_df[TARGET]
     if NORMALIZE:
         label = label / train_df["scale"]
         weights = train_df["scale"].to_numpy() * (1.0 if weights is None else weights)
     dtrain = lgb.Dataset(train_df[feats], label=label,
                          weight=weights,
-                         categorical_feature=output_key_columns(),
+                         categorical_feature=_categorical(feats),
                          free_raw_data=False)
     callbacks = [lgb.log_evaluation(period=0)]
     valid_sets = [dtrain]
     if valid_df is not None:
-        vweights = _sample_weights(valid_df) if USE_WEIGHTS else None
+        vweights = _sample_weights(valid_df) if USE_WEIGHTS or RECENCY_HALFLIFE else None
         vlabel = valid_df[TARGET]
         if NORMALIZE:
             vlabel = vlabel / valid_df["scale"]
@@ -637,7 +981,7 @@ def train_lgb(train_df, feats, valid_df=None, num_boost_round=1500):
         dvalid = lgb.Dataset(valid_df[feats], label=vlabel,
                              weight=vweights,
                              reference=dtrain,
-                             categorical_feature=output_key_columns(),
+                             categorical_feature=_categorical(feats),
                              free_raw_data=False)
         valid_sets.append(dvalid)
         callbacks.append(lgb.early_stopping(stopping_rounds=100, verbose=False))
@@ -673,7 +1017,10 @@ BUFFER_DAYS = max(LAGS + YEAR_LAGS) + max(ROLL_WINDOWS) + 5  # history for featu
 
 
 def buffer_days() -> int:
-    return (max(LAGS + YEAR_LAGS) if USE_YEARLY else max(LAGS)) + max(ROLL_WINDOWS) + 5
+    need = (max(LAGS + YEAR_LAGS) if USE_YEARLY else max(LAGS)) + max(ROLL_WINDOWS)
+    if USE_FAR:
+        need = max(need, max(FAR_LAGS), max(s + w for s, w in FAR_ROLLS))
+    return need + 5
 
 # forecast_future()'s calibration curve: a real, uninterrupted 365-day
 # forward forecast has no future actuals to periodically reseed lags with
@@ -768,7 +1115,9 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
     """
     price_cols = dense_history.attrs.get("price_cols", [])
     weather_cols = dense_history.attrs.get("weather_cols", [])
-    exog_cols = price_cols + weather_cols
+    exog_cols = (price_cols + weather_cols + STOCK_COLS + (REC_RAW if USE_REC else [])
+                 + (CLUSTER_COLS if USE_CLUSTERS else [])
+                 + (["ship_cum"] if REC_SHIP_ACTUAL else []))
     origin = dense_history.attrs.get("origin", dense_history[DATE].min())
     keys = dense_history[KEY].drop_duplicates().reset_index(drop=True)
     explain_out = {} if explain else None
@@ -780,6 +1129,12 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
     if exog_cols and future_price is None:
         future_price = (dense_history.sort_values(DATE).groupby(KEY)[exog_cols]
                         .last().to_dict("index"))
+        if STOCK_FUTURE == "zero" and "oos_demand_share" in STOCK_COLS:
+            for values in future_price.values():
+                values["oos_demand_share"] = 0.0
+        if USE_REC:
+            for values in future_price.values():
+                values["rec"] = 0.0     # no receipts unless the calendar says so
     # Known covariate calendar (actual/planned price + actual weather) by day:
     # {Timestamp -> DataFrame[KEY + cal_cols]}.
     price_by_day, cal_cols = {}, []
@@ -874,6 +1229,26 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
         # comment above pred's computation for why this must not be the
         # calibrated value.
         buf.loc[buf[DATE] == day, TARGET] = pred
+        if USE_REC and not REC_SHIP_ACTUAL:
+            # Cumulative shipped = yesterday's + today's predicted units.
+            prev = buf.loc[buf[DATE] == day - pd.Timedelta(days=1), KEY + ["ship_cum"]]
+            today = buf.loc[buf[DATE] == day, KEY].merge(prev, on=KEY, how="left")
+            today = today.merge(fe.loc[mask, KEY].assign(p=pred).astype({c: "string" for c in KEY}),
+                                on=KEY, how="left")
+            buf.loc[buf[DATE] == day, "ship_cum"] = (today["ship_cum"].fillna(0.0)
+                                                    + today["p"].fillna(0.0)).to_numpy()
+        if USE_INV:
+            # End-of-day stock = start-of-day stock - predicted units, never below 0.
+            # With INV_FLOW, deliveries are added and the unfloored balance is kept.
+            if INV_FLOW:
+                end = (fe.loc[mask, "inv_start_raw"].to_numpy(dtype=float)
+                       + fe.loc[mask, "rec"].fillna(0.0).to_numpy(dtype=float) - pred)
+            else:
+                end = np.clip(fe.loc[mask, "inventory_units"].to_numpy(dtype=float) - pred, 0, None)
+            left = fe.loc[mask, KEY].astype({c: "string" for c in KEY}).assign(_left=end)
+            today = buf.loc[buf[DATE] == day, KEY].astype({c: "string" for c in KEY})
+            buf.loc[buf[DATE] == day, "inv_end"] = (today.merge(left, on=KEY, how="left")["_left"]
+                                                    .to_numpy())
         out = fe.loc[mask, KEY + [DATE]].copy()
         out["forecast_units"] = reported_pred
         out_rows.append(out)
@@ -925,6 +1300,11 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
 
     model = train_lgb(tr, feats, val)
     best_iter = model.best_iteration or model.current_iteration()
+    if MIN_ROUNDS and best_iter < MIN_ROUNDS:
+        print(f"[backtest] early stopping kept {best_iter} rounds; retraining with "
+              f"--min-rounds {MIN_ROUNDS}")
+        model = train_lgb(tr, feats, None, num_boost_round=MIN_ROUNDS)
+        best_iter = MIN_ROUNDS
     if REFIT_FULL:
         # Short histories: the 28-day validation window is the most recent
         # (and most relevant) data — refit on train+val at the chosen size.
@@ -944,6 +1324,10 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
     cal_cols = list(weather_cols)
     if known_prices and price_cols:
         cal_cols += price_cols
+    if USE_REC and REC_MODE == "known":
+        cal_cols += REC_RAW
+    if USE_REC and REC_SHIP_ACTUAL:
+        cal_cols += ["ship_cum"]   # LEAK: actual test-period shipments
     price_cal = test[KEY + [DATE] + cal_cols].copy() if cal_cols else None
     if cal_cols:
         print(f"[backtest] known covariate calendar: {cal_cols}")
@@ -1096,9 +1480,33 @@ def backtest_trailing(df, feats, backtest_days):
 # --------------------------------------------------------------------------- #
 # 6. Recursive forward forecast (future, beyond all data)
 # --------------------------------------------------------------------------- #
+def planned_receipts_calendar(receipts: pd.DataFrame, dense: pd.DataFrame,
+                              horizon: int) -> pd.DataFrame | None:
+    """Deliveries dated after the last history day, as a KEY x day calendar for the forecast.
+
+    One row per series and horizon day, with that day's units (rec) and the running total
+    received so far (rec_cum). None when nothing is planned for a known series; deliveries
+    of SKU x site pairs that have never sold are ignored, as those pairs get no forecast.
+    """
+    last_day = dense[DATE].max()
+    days = pd.date_range(last_day + pd.Timedelta(days=1), periods=horizon)
+    base = dense.loc[dense[DATE] == last_day, KEY + ["rec_cum"]].astype({c: "string" for c in KEY})
+    plan = receipts[receipts[DATE].isin(days)].astype({c: "string" for c in KEY})
+    plan = plan.merge(base[KEY], on=KEY)
+    if plan.empty:
+        return None
+    cal = (base.rename(columns={"rec_cum": "_received"})
+           .merge(pd.DataFrame({DATE: days}), how="cross")
+           .merge(plan[KEY + [DATE, "rec"]], on=KEY + [DATE], how="left")
+           .sort_values(KEY + [DATE]))
+    cal["rec"] = cal["rec"].fillna(0.0)
+    cal["rec_cum"] = cal["_received"] + cal.groupby(KEY)["rec"].cumsum()
+    return cal[KEY + [DATE] + REC_RAW].reset_index(drop=True)
+
+
 def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None,
                     explain=False, explain_path=None, calibrate=False,
-                    holiday_calendar=None):
+                    holiday_calendar=None, receipts_calendar=None):
     """Refit on all history, then roll forward `horizon` days recursively.
 
     price_calendar (optional): known/planned price+discount rows for dates
@@ -1120,6 +1528,9 @@ def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None
     plan changes the model's information enough that the curve (measured
     with no such plan) no longer applies; use it un-recalibrated in that
     case rather than apply a correction measured for a different situation.
+
+    receipts_calendar (optional): planned deliveries from planned_receipts_calendar().
+    Unlike price_calendar it does not switch MONTHLY_BIAS_CURVE off.
     """
     train_full = trainable_rows(df)
     model = train_lgb(train_full, feats, valid_df=None,
@@ -1143,6 +1554,10 @@ def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None
     elif calibrate and price_calendar is not None:
         print("[forecast] --calibrate requested but a --future-prices calendar was "
               "supplied — skipping MONTHLY_BIAS_CURVE (measured without one, doesn't apply here)")
+
+    if receipts_calendar is not None:
+        price_calendar = (receipts_calendar if price_calendar is None else
+                          price_calendar.merge(receipts_calendar, on=KEY + [DATE], how="outer"))
 
     fc, explain_data = recursive_forecast(model, df, feats,
                             last_day + pd.Timedelta(days=1),
@@ -1190,6 +1605,17 @@ def main():
                     help="Holdout window length for backtest")
     ap.add_argument("--no-price", action="store_true",
                     help="Ignore price/discount columns as features")
+    ap.add_argument("--no-reduce-mem", action="store_true",
+                    help="Keep float64/int64 feature columns (skip reduce_mem_usage downcasting)")
+    ap.add_argument("--feature-cache-dir", default=FEATURE_CACHE_DIR,
+                    help="Where the built (and downcast) feature frame is saved and reused")
+    ap.add_argument("--no-feature-cache", action="store_true",
+                    help="Always rebuild features; do not read or write the feature cache")
+    ap.add_argument("--train-min-stock", type=float, default=None,
+                    help="Leave SKU x site x days with available stock (inventory_start + inbound) "
+                         "below this out of TRAINING (e.g. 1). Features and scoring use every day.")
+    ap.add_argument("--train-stock-file", default=os.path.join(HERE, "data", "client", "inventory.tsv"),
+                    help="Daily stock per site x SKU for --train-min-stock")
     ap.add_argument("--as-of", default=None,
                     help="Exclude shipment rows after this date and include zero-shipment "
                          "days through it (YYYY-MM-DD)")
@@ -1216,6 +1642,27 @@ def main():
                                          "data", "external", "holiday.tsv"),
                     help="Tab-separated holiday calendar with ship_day, holiday_name, "
                          "and holiday_type columns (defaults to data/external/holiday.tsv)")
+    ap.add_argument("--paydays", action="store_true",
+                    help="Add payday features: last working day of the month, working "
+                         "days since it, days to month end")
+    ap.add_argument("--long-weekends", action="store_true",
+                    help="Add long-weekend features (runs of >= 3 days off = Sat/Sun + "
+                         "--holidays dates, bridge days, working day before/after)")
+    ap.add_argument("--momentum", action="store_true",
+                    help="Add momentum ratios: rolling mean 7/28, 14/28 and 28/56 days")
+    ap.add_argument("--pin-growth", action="store_true",
+                    help="Add PIN-reach features from the raw input (active PINs, new PINs, "
+                         "new share, growth), lagged 28 days so they never see the "
+                         "forecast block. Needs --refresh-days 1..28 and --horizon <= 28.")
+    ap.add_argument("--recency-halflife", type=float, default=None,
+                    help="Down-weight old training rows: weight halves every N days of age")
+    ap.add_argument("--stock", default=None,
+                    help="stock_total_daily.tsv from build_inventory.py: adds out-of-stock "
+                         "demand share and stock cover (days) as features, as of the end of "
+                         "the previous day")
+    ap.add_argument("--stock-future", choices=["hold", "zero"], default="hold",
+                    help="Stock features on forecast days: hold the last known value "
+                         "(default) or set the out-of-stock share to 0 (unconstrained demand)")
     ap.add_argument("--train-end", default=None,
                     help="Train on data <= this date, recursively backtest all "
                          "data after it (e.g. 2024-12-31 to backtest 2025). "
@@ -1290,9 +1737,59 @@ def main():
                     help="Forecast grain: sku (SKU x day), zip (postal x day, all SKUs; "
                          "lets --weather join per PIN), sku-zip (SKU x postal x day), "
                          "sku-zip-site (SKU x postal x site x day), or overall (day total).")
+    ap.add_argument("--receipts-feat", default=None,
+                    help="receipts.tsv (receipt_date, site_code, SKU, units_received): add "
+                         "per-series receipt and stock-proxy features. Needs --grain sku-zip "
+                         "with postal_code = site code (one series per SKU x site)")
+    ap.add_argument("--receipts-mode", choices=["known", "past"], default="known",
+                    help="known: test-period receipts are a known calendar (planned "
+                         "inbound); past: no receipts assumed after each origin")
+    ap.add_argument("--lag-prices", action="store_true",
+                    help="Price/discount features from the last sale price known at the end of "
+                         "the previous day; forecast days keep the last price before the origin")
+    ap.add_argument("--inventory", choices=["snapshot", "asof", "sales", "flow", "forward"],
+                    default=None,
+                    help="Add start-of-day stock (inventory_units) as a feature (asof "
+                         "needs --receipts-feat). snapshot: --inventory-file as is (LEAKS THE TARGET in "
+                         "a backtest: it is counted back from 26 Nov 2026 by adding later "
+                         "sales); asof: same method counted back from the stock at the cutoff; "
+                         "sales: inventory_units column of a sales file (--inventory-file "
+                         "with_price.tsv), carried forward between sale days (same leak); "
+                         "flow: inventory_end_raw of --inventory-file (counted back from 26 Nov "
+                         "with deliveries and sales, so it still knows later ones), plus stock "
+                         "cover / stockout / restock features; forward: same features from "
+                         "received - shipped to date (no leak)")
+    ap.add_argument("--inventory-file", default="data/client/inventory.tsv",
+                    help="date, site_code, SKU, inventory_end (used by --inventory snapshot)")
+    ap.add_argument("--stock-proxy-actual", action="store_true",
+                    help="DIAGNOSTIC, LEAKS THE TARGET: build stock_proxy in the test period "
+                         "from actual shipments instead of the model's own forecasts")
+    ap.add_argument("--densify-all", action="store_true",
+                    help="Zero-fill every series from the first data day (not from its own first "
+                         "sale). Series that first sell in the test period are then forecast too, "
+                         "which tells the model in advance which series will exist")
+    ap.add_argument("--force-yearly", action="store_true",
+                    help="Keep yearly features (lag_364/365/371, ly_week_mean, yoy_ratio, "
+                         "month, weekofyear, dayofyear) even when history is under ~400 days")
+    ap.add_argument("--season-flags", action="store_true",
+                    help="Add is_year_end_new_year (28 Dec - 5 Jan) and the Japan-only "
+                         "is_golden_week / is_obon flags fixed at 0, as in the baseline run")
+    ap.add_argument("--clusters", default=None,
+                    help="build_clusters.py output (SKU, postal_code, form, demand_class, "
+                         "cluster): add cluster labels and cluster-level demand features")
+    ap.add_argument("--min-rounds", type=int, default=0,
+                    help="If early stopping keeps fewer boosting rounds, retrain with this many")
+    ap.add_argument("--far-lags", action="store_true",
+                    help="Add lags 29-34 and rolling means rmean_{28,35,42}_{7,28} "
+                         "(window ending 28/35/42 days back), as in the M5 LightGBM setup")
     args = ap.parse_args()
-    global OBJECTIVE
+    global OBJECTIVE, USE_FAR
     OBJECTIVE = args.objective
+    USE_FAR = args.far_lags
+    global DENSIFY_ALL, FORCE_YEARLY, USE_SEASON
+    DENSIFY_ALL = args.densify_all
+    FORCE_YEARLY = args.force_yearly
+    USE_SEASON = args.season_flags
 
     global KEY, USE_WEIGHTS, USE_MONOTONE, USE_HOLIDAYS, HOLIDAY_DETAIL, USE_YEARLY
     global MISSING_DAYS, NORMALIZE, REFIT_FULL
@@ -1311,6 +1808,11 @@ def main():
     REFIT_FULL = args.refit_full
     USE_YEARLY = not args.no_yearly_features
     os.makedirs(args.outdir, exist_ok=True)
+    global LAG_PRICE
+    LAG_PRICE = args.lag_prices
+    if LAG_PRICE and (args.no_price or args.known_prices or args.future_prices):
+        raise SystemExit("--lag-prices cannot be combined with --no-price, --known-prices "
+                         "or --future-prices")
     agg = load_and_aggregate(args.input, use_price=not args.no_price)
     print(f"[data] {args.input}: ship_day {agg[DATE].min().date()}..{agg[DATE].max().date()} "
           f"({agg[DATE].nunique()} days with shipments)")
@@ -1318,7 +1820,24 @@ def main():
           f"{[display_column_name(column) for column in output_key_columns()] or ['overall']} "
           f"sample_weights={USE_WEIGHTS} "
           f"monotone={USE_MONOTONE} holidays={USE_HOLIDAYS}")
-    holiday_calendar = load_holiday_calendar(args.holidays) if USE_HOLIDAYS else None
+    global USE_MOMENTUM, PIN_DAILY, RECENCY_HALFLIFE
+    USE_MOMENTUM = args.momentum
+    RECENCY_HALFLIFE = args.recency_halflife
+    if args.pin_growth:
+        if args.train_end and not 1 <= args.refresh_days <= PIN_LAG:
+            raise ValueError(f"--pin-growth needs --refresh-days 1..{PIN_LAG} with --train-end "
+                             "(longer blocks would see PIN activity from the test period)")
+        if args.horizon > PIN_LAG:
+            raise ValueError(f"--pin-growth needs --horizon <= {PIN_LAG}")
+        PIN_DAILY = build_pin_growth(
+            args.input, pd.to_datetime(args.as_of).normalize() if args.as_of else None)
+        print(f"[growth] PIN features {PIN_GROWTH_COLS} (lag {PIN_LAG}d)")
+    global USE_PAYDAY, USE_LONG_WEEKEND
+    USE_PAYDAY = args.paydays
+    USE_LONG_WEEKEND = args.long_weekends
+    # Long weekends need the holiday dates even when holiday features are off.
+    holiday_calendar = (load_holiday_calendar(args.holidays)
+                        if USE_HOLIDAYS or USE_PAYDAY or USE_LONG_WEEKEND else None)
     if holiday_calendar is not None:
         print(f"[holidays] loaded {len(holiday_calendar)} events "
               f"({holiday_calendar[DATE].min().date()}.."
@@ -1343,7 +1862,10 @@ def main():
               f"excluded {before - len(agg):,} out-of-range rows")
     span_days = (agg[DATE].max() - agg[DATE].min()).days + 1
     min_yearly_span = max(YEAR_LAGS) + max(ROLL_WINDOWS)
-    if USE_YEARLY and span_days < min_yearly_span:
+    if USE_YEARLY and span_days < min_yearly_span and FORCE_YEARLY:
+        print(f"[config] history spans only {span_days} days (< {min_yearly_span}); "
+              f"yearly features kept on (--force-yearly): year-ago lags are mostly empty")
+    elif USE_YEARLY and span_days < min_yearly_span:
         USE_YEARLY = False
         print(f"[config] history spans only {span_days} days (< {min_yearly_span}): "
               f"yearly features (year-ago lags, yoy_ratio, month, weekofyear, "
@@ -1402,6 +1924,21 @@ def main():
         print(f"[weather] merged {len(weather_cols)} signals "
               f"({weather_cols}); {miss:.1f}% rows missing weather")
 
+    # Merge stock features (by day; previous day's end-of-day values).
+    if args.stock:
+        global STOCK_COLS, STOCK_FUTURE
+        STOCK_FUTURE = args.stock_future
+        st = pd.read_csv(args.stock, sep="	", parse_dates=[DATE])
+        st = st.set_index(DATE)[STOCK_FEATURES].sort_index()
+        st = st.reindex(pd.date_range(st.index.min(), st.index.max())).shift(1)
+        st["stock_cover_days"] = st["stock_cover_days"].clip(upper=365)
+        st.index.name = DATE
+        saved = dict(dense.attrs)
+        dense = dense.merge(st.reset_index(), on=DATE, how="left")
+        dense.attrs.update(saved)
+        STOCK_COLS = list(STOCK_FEATURES)
+        print(f"[stock] merged {STOCK_COLS} from {args.stock} (future: {STOCK_FUTURE})")
+
     # Merge ad spend (exogenous, known by ASIN x postal_code x day) if
     # provided — opt-in, reuses the exact same "exogenous calendar merged
     # onto dense, becomes a real feature via price_cols" mechanism as
@@ -1428,11 +1965,138 @@ def main():
         print(f"[ad-spend] merged ad_spend_yen ({nonzero:,}/{len(dense):,} rows non-zero) "
               f"from {args.ad_spend}")
 
-    feat_df = add_features(dense, holiday_calendar=holiday_calendar)
-    # Preserve metadata that pandas drops across operations.
-    feat_df.attrs["price_cols"] = dense.attrs.get("price_cols", [])
-    feat_df.attrs["weather_cols"] = weather_cols
-    feat_df.attrs["origin"] = dense.attrs.get("origin", dense[DATE].min())
+    global USE_REC, REC_MODE, MIN_ROUNDS, REC_SHIP_ACTUAL
+    planned_receipts = None
+    MIN_ROUNDS = args.min_rounds
+    REC_SHIP_ACTUAL = args.stock_proxy_actual
+    if args.receipts_feat:
+        if KEY != ["ASIN", "postal_code"]:
+            raise SystemExit("--receipts-feat needs --grain sku-zip with postal_code = site code")
+        USE_REC, REC_MODE = True, args.receipts_mode
+        rc = pd.read_csv(args.receipts_feat, sep="\t", dtype=str)
+        rc = pd.DataFrame({"ASIN": rc["SKU"].str.strip(), "postal_code": rc["site_code"].str.strip(),
+                           DATE: pd.to_datetime(rc["receipt_date"]),
+                           "rec": pd.to_numeric(rc["units_received"], errors="coerce")})
+        rc = rc.groupby(["ASIN", "postal_code", DATE], as_index=False)["rec"].sum()
+        saved = dict(dense.attrs)
+        for c in KEY:
+            dense[c] = dense[c].astype("string")
+        dense = dense.merge(rc, on=["ASIN", "postal_code", DATE], how="left")
+        dense["rec"] = dense["rec"].fillna(0.0)
+        dense = dense.sort_values(KEY + [DATE]).reset_index(drop=True)
+        # Receipts before a series' first day count toward its cumulative total.
+        first = dense.groupby(KEY)[DATE].min().rename("first").reset_index()
+        pre = rc.merge(first, on=KEY)
+        pre = (pre[pre[DATE] < pre["first"]].groupby(KEY)["rec"].sum()
+               .rename("pre").reset_index())
+        dense = dense.merge(pre, on=KEY, how="left")
+        keys = [dense[c] for c in KEY]
+        dense["rec_cum"] = dense["rec"].groupby(keys, sort=False).cumsum() + dense["pre"].fillna(0.0)
+        dense["ship_cum"] = dense[TARGET].fillna(0.0).groupby(keys, sort=False).cumsum()
+        dense = dense.drop(columns=["pre"])
+        dense.attrs.update(saved)
+        print(f"[receipts] {rc['rec'].sum():,.0f} units received; "
+              f"{(dense['rec'] > 0).sum():,} series-days with receipts (mode: {REC_MODE})")
+        if REC_MODE == "known" and (args.forecast_future or not args.train_end):
+            planned_receipts = planned_receipts_calendar(rc, dense, args.horizon)
+            units = 0 if planned_receipts is None else planned_receipts["rec"].sum()
+            print(f"[receipts] {units:,.0f} units planned in the {args.horizon}-day horizon"
+                  + ("" if units else " - WARNING: no planned deliveries, so the forecast "
+                                      "assumes none arrive"))
+
+    global USE_INV, INV_FLOW
+    if args.inventory:
+        if KEY != ["ASIN", "postal_code"]:
+            raise SystemExit("--inventory needs --grain sku-zip with postal_code = site code")
+        if args.inventory in ("asof", "flow", "forward") and not USE_REC:
+            raise SystemExit(f"--inventory {args.inventory} needs --receipts-feat")
+        INV_FLOW = args.inventory in ("flow", "forward")
+        USE_INV = True
+        saved = dict(dense.attrs)
+        for c in KEY:
+            dense[c] = dense[c].astype("string")
+        if args.inventory == "asof":
+            cutoff = args.train_end or dense[DATE].max()
+            dense["inv_end"] = asof_inventory_end(dense, cutoff)
+        elif args.inventory == "forward":
+            dense["inv_end"] = dense["rec_cum"] - dense["ship_cum"]
+        elif args.inventory == "sales":
+            # The column exists only on sale rows: stock left after a sale day is carried
+            # forward to the next one. Empty until the series' first sale.
+            iv = pd.read_csv(args.inventory_file, sep="\t",
+                             dtype={"SKU": "string", "Site_Code": "string"},
+                             usecols=["ship_day", "Site_Code", "SKU", "inventory_units"])
+            iv = pd.DataFrame({"ASIN": iv["SKU"].str.strip(),
+                               "postal_code": iv["Site_Code"].str.strip(),
+                               DATE: pd.to_datetime(iv["ship_day"]),
+                               "_start": iv["inventory_units"].astype(float)})
+            per_day = iv.groupby(KEY + [DATE])["_start"]
+            if per_day.nunique().max() > 1:
+                raise ValueError("inventory_units differs within one SKU x site x day")
+            dense = dense.merge(per_day.first().reset_index(), on=KEY + [DATE], how="left",
+                                validate="one_to_one").sort_values(KEY + [DATE])
+            dense["inv_end"] = ((dense["_start"] - dense[TARGET]).clip(lower=0)
+                                .groupby([dense[c] for c in KEY]).ffill())
+            dense = dense.drop(columns="_start").reset_index(drop=True)
+        else:
+            end_col = "inventory_end_raw" if INV_FLOW else "inventory_end"
+            iv = pd.read_csv(args.inventory_file, sep="\t",
+                             dtype={"SKU": "string", "site_code": "string"},
+                             usecols=["date", "site_code", "SKU", end_col])
+            iv = pd.DataFrame({"ASIN": iv["SKU"].str.strip(),
+                               "postal_code": iv["site_code"].str.strip(),
+                               DATE: pd.to_datetime(iv["date"]),
+                               "inv_end": iv[end_col].astype(float)})
+            dense = dense.merge(iv, on=KEY + [DATE], how="left", validate="one_to_one")
+            if INV_FLOW:
+                dense = dense.sort_values(KEY + [DATE]).reset_index(drop=True)
+                step = dense["inv_end"].groupby([dense[c] for c in KEY]).diff()
+                off = (step - (dense["rec"] - dense[TARGET].fillna(0.0))).abs() > 0.01
+                print(f"[inventory] {int(off.sum()):,} series-days where the stock change differs "
+                      f"from received - shipped")
+        dense.attrs.update(saved)
+        print(f"[inventory] mode {args.inventory}: {dense['inv_end'].isna().mean():.1%} rows "
+              f"without a value"
+              + (" | WARNING: counted back from the 26 Nov 2026 snapshot, so it contains "
+                 "test-period sales" if args.inventory not in ("asof", "forward") and args.train_end else ""))
+
+    global USE_CLUSTERS
+    if args.clusters:
+        cl = pd.read_csv(args.clusters, sep="\t", dtype=str)
+        cl = cl.rename(columns={"SKU": "ASIN"})[["ASIN", "postal_code"] + CLUSTER_COLS]
+        saved = dict(dense.attrs)
+        for c in KEY:
+            dense[c] = dense[c].astype("string")
+        dense = dense.merge(cl.astype({"ASIN": "string", "postal_code": "string"}),
+                            on=["ASIN", "postal_code"], how="left")
+        for c in CLUSTER_COLS:
+            dense[c] = dense[c].fillna("unknown")
+        dense.attrs.update(saved)
+        USE_CLUSTERS = True
+        print(f"[clusters] {dense['cluster'].nunique()} clusters merged from {args.clusters}")
+
+    global STOCKOUT_IDX
+    if args.train_min_stock is not None:
+        STOCKOUT_IDX = load_stockout_index(args.train_stock_file, args.train_min_stock)
+    cache_path = None if args.no_feature_cache else feature_cache_path(args)
+    if cache_path and os.path.exists(cache_path):
+        feat_df = pd.read_pickle(cache_path)
+        print(f"[cache] loaded features from {cache_path} ({len(feat_df):,} rows)")
+    else:
+        feat_df = add_features(dense, holiday_calendar=holiday_calendar)
+        # Preserve metadata that pandas drops across operations.
+        feat_df.attrs["price_cols"] = dense.attrs.get("price_cols", [])
+        feat_df.attrs["weather_cols"] = weather_cols
+        feat_df.attrs["origin"] = dense.attrs.get("origin", dense[DATE].min())
+        if not args.no_reduce_mem:
+            # Columns the recursive forecast writes back into stay float64 (exact feedback).
+            feat_df = reduce_mem_usage(feat_df, exclude=[TARGET, "ship_cum", "inv_end"])
+        if cache_path:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            tmp = cache_path + ".tmp"
+            feat_df.to_pickle(tmp)
+            os.replace(tmp, cache_path)
+            print(f"[cache] saved features to {cache_path}")
     feats = feature_columns(feat_df)
     print(f"[features] {len(feats)} features: "
           f"{[display_column_name(feature) for feature in feats]}")
@@ -1498,7 +2162,8 @@ def main():
         forecast_future(feat_df, feats, args.horizon, best_iter, out_path,
                         price_calendar=future_price_cal, explain=args.explain,
                         calibrate=args.calibrate,
-                        holiday_calendar=holiday_calendar)
+                        holiday_calendar=holiday_calendar,
+                        receipts_calendar=planned_receipts)
 
 
 if __name__ == "__main__":
